@@ -1,0 +1,78 @@
+# ============================================================
+#  DrBlackFit — что не попадает в репозиторий
+# ============================================================
+
+# ---------- ОС и IDE ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+*.orig
+*.rej
+*.bak
+.history/
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# ---------- Dart / Flutter ----------
+.dart_tool/
+.packages
+*.log
+/dist/
+.pub/
+.pub-cache/
+.fvm/
+build/
+**/build/
+coverage/
+.flutter-plugins
+.flutter-plugins-dependencies
+**/doc/api/
+app.*.symbols
+app.*.map.json
+
+# ---------- Android ----------
+# Локальные пути SDK и пароли к ключу подписи — никогда не публикуются.
+android/local.properties
+**/key.properties
+**/*.jks
+**/*.keystore
+android/.gradle/
+android/.cxx/
+android/captures/
+android/app/debug
+android/app/profile
+android/app/release
+android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+
+# ---------- Платформы вне scope ----------
+# Проект поддерживает только Android и Windows.
+# Папки восстанавливаются командой `flutter create --platforms=... .`
+/ios/
+/macos/
+/linux/
+/web/
+
+# ---------- Windows ----------
+windows/flutter/ephemeral/
+windows/x64/
+windows/x86/
+
+# ---------- Внутренние материалы: не публикуются ----------
+# Спека, планы доработок, логи агента и черновики остаются локально.
+/plans/
+/.dsh-tools/
+/temp_calc/
+/kilo.json
+/.kilo/
+/extracted_text.txt
+/extract_pdf.py
+/mcp_server.py
+/docs/ai-model-tuning.md
+
+# Тест свежести спеки читает plans/spec и работает только в локальной копии.
+/test/unit/spec_freshness_test.dart

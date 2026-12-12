@@ -1,0 +1,13 @@
+# Шаблон для android/key.properties (сам key.properties в git не попадает).
+# Скопируйте этот файл в key.properties и подставьте свои значения.
+
+# Абсолютный путь к хранилищу ключей. Прямые слэши — так надёжнее в .properties.
+storeFile=C:/path/to/your-release-key.jks
+
+# Пароль хранилища и пароль ключа (у keytool они обычно совпадают).
+storePassword=ВАШ_ПАРОЛЬ
+keyPassword=ВАШ_ПАРОЛЬ
+
+# Алиас ключа, заданный при создании: keytool ... -alias drblackfit.
+# Для нового applicationId используется новый ключ DrBlackFit.
+keyAlias=drblackfit
