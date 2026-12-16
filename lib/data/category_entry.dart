@@ -33,4 +33,9 @@ const List<String> defaultCategoryNames = [
   'Ноги',
   'Руки',
   'Плечи',
+  'Торс',
+  'Все тело',
 ];
+
+/// Дефолтные категории с `cardio = 1`; остальные создаются с `cardio = 0`.
+const Set<String> defaultCardioCategoryNames = {'Все тело'};

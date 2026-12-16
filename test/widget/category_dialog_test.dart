@@ -114,6 +114,6 @@ void main() {
         store.categories.firstWhere((c) => c.id == category.id);
     expect(updated.name, 'Изменённая');
     expect(updated.cardio, 1);
-    expect(store.categories.length, 5, reason: 'update, не add');
+    expect(store.categories.length, 7, reason: 'update, не add');
   });
 }

@@ -98,11 +98,18 @@ void main() {
       expect(unchanged.categoryId, equals(exercise.categoryId));
     });
 
-    test('defaultExerciseNames содержит 22 упражнения', () {
-      expect(defaultExerciseNames.length, equals(22));
+    test('defaultExerciseNames содержит 32 упражнения', () {
+      expect(defaultExerciseNames.length, equals(32));
       expect(defaultExerciseNames.contains('Пулловер лежа на скамье (гантель)'), isTrue);
       expect(defaultExerciseNames.contains('Жим штанги лёжа'), isTrue);
       expect(defaultExerciseNames.contains('Присед (горизонтальная платформа)'), isTrue);
+      expect(defaultExerciseNames.contains('Бабочка обратная (блок)'), isTrue);
+      expect(defaultExerciseNames.contains('Пресс лёжа на скамье'), isTrue);
+      expect(defaultExerciseNames.contains('Ходьба, дорожка'), isTrue);
+      expect(
+        defaultExerciseNames.contains('Жим ногами в рычажном тренажёре'),
+        isFalse,
+      );
     });
 
     test('fromJson с categoryId как null ожидает default 0', () {

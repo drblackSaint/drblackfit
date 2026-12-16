@@ -299,7 +299,19 @@ void main() {
     ));
 
     await pumpScreen(tester, const ExerciseTable());
+    await tester.scrollUntilVisible(
+      find.text('Тест-категория (1)'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Тест-категория (1)'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Тест-упражнение'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('Тест-упражнение'));
     await tester.pumpAndSettle();
@@ -324,6 +336,12 @@ void main() {
       );
 
       await pumpScreen(tester, const CategoryTable());
+      await tester.scrollUntilVisible(
+        find.text('Кат-A'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Кат-A'));
       await tester.pumpAndSettle();
       expect(find.text('Изменить'), findsOneWidget, reason: 'sanity');

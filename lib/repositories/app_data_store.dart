@@ -190,7 +190,10 @@ class AppDataStore extends ChangeNotifier {
     }
     if (categories.length != defaultCategoryNames.length ||
         categories.any(
-          (c) => !defaultCategoryNames.contains(c.name) || c.cardio != 0,
+          (c) =>
+              !defaultCategoryNames.contains(c.name) ||
+              c.cardio !=
+                  (defaultCardioCategoryNames.contains(c.name) ? 1 : 0),
         )) {
       return true;
     }
@@ -750,7 +753,11 @@ class AppDataStore extends ChangeNotifier {
     if (_categories.isEmpty && !categoriesBlocked) {
       await _categoryManager.addAll([
         for (final name in defaultCategoryNames)
-          CategoryEntry(id: 0, name: name),
+          CategoryEntry(
+            id: 0,
+            name: name,
+            cardio: defaultCardioCategoryNames.contains(name) ? 1 : 0,
+          ),
       ]);
       changed = true;
       _categories = _categoryManager.getAllEntries();

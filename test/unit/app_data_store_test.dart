@@ -106,9 +106,44 @@ void main() {
         () async {
       final store = await bootstrap();
 
-      expect(store.exercises.isNotEmpty, isTrue);
-      expect(store.categories.length, 5);
-      expect(store.measurementCategories.isNotEmpty, isTrue);
+      expect(store.exercises.length, 32);
+      expect(store.categories.length, 7);
+      expect(
+        store.categories.map((c) => c.name),
+        containsAll([
+          'Спина',
+          'Грудь',
+          'Ноги',
+          'Руки',
+          'Плечи',
+          'Торс',
+          'Все тело',
+        ]),
+      );
+      final cardioCategory = store.categories.firstWhere(
+        (c) => c.name == 'Все тело',
+      );
+      expect(cardioCategory.cardio, 1);
+      expect(
+        store.categories.where((c) => c.cardio != 0).map((c) => c.name),
+        ['Все тело'],
+      );
+      expect(store.measurementCategories.length, 15);
+      final categoryNameById = {
+        for (final c in store.categories) c.id: c.name,
+      };
+      expect(
+        categoryNameById[store.exercises
+            .firstWhere((e) => e.name == 'Пресс верхний (блок)')
+            .categoryId],
+        'Торс',
+      );
+      expect(
+        categoryNameById[store.exercises
+            .firstWhere((e) => e.name == 'Лицевая тяга (блок)')
+            .categoryId],
+        'Спина',
+      );
     });
 
     test('app_state.json содержит id дефолтного профиля', () async {
@@ -2532,7 +2567,7 @@ void main() {
   group('первый запуск — батчинг', () {
     test('пишет в файлы < 10 раз (было ~44)', () async {
       await bootstrap();
-      // До рефакторинга: 5 + 22 + 15 + 1 + 1 = 44 записи.
+      // До рефакторинга: 7 + 32 + 15 + 1 + 1 = 56 записей.
       // После: ~5–6 (по одной на файл + app_state).
       expect(DataManager.saveDataCallCount, lessThan(10),
           reason: 'first launch must batch writes, not per-entry');
@@ -4798,6 +4833,13 @@ void main() {
           categoryNames.contains(value),
           isTrue,
           reason: '«$value» нет среди defaultCategoryNames',
+        );
+      }
+      for (final name in defaultCardioCategoryNames) {
+        expect(
+          categoryNames.contains(name),
+          isTrue,
+          reason: 'cardio-категория «$name» отсутствует среди дефолтов',
         );
       }
     });

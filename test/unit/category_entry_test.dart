@@ -58,37 +58,45 @@ void main() {
       expect(map['cardio'], equals(0));
     });
 
-    test('все 5 дефолтных категорий загружены через _populateIfNeeded', () {
+    test('все 7 дефолтных категорий создаются с ожидаемыми именами', () {
       final categories = <CategoryEntry>[];
 
       for (final name in defaultCategoryNames) {
         final category = CategoryEntry(
           id: name.hashCode,
           name: name,
+          cardio: defaultCardioCategoryNames.contains(name) ? 1 : 0,
         );
         categories.add(category);
       }
 
-      expect(categories.length, equals(5));
+      expect(categories.length, equals(7));
       expect(categories.map((c) => c.name).contains('Спина'), isTrue);
       expect(categories.map((c) => c.name).contains('Грудь'), isTrue);
       expect(categories.map((c) => c.name).contains('Ноги'), isTrue);
       expect(categories.map((c) => c.name).contains('Руки'), isTrue);
       expect(categories.map((c) => c.name).contains('Плечи'), isTrue);
+      expect(categories.map((c) => c.name).contains('Торс'), isTrue);
+      expect(categories.map((c) => c.name).contains('Все тело'), isTrue);
     });
 
-    test('все дефолтные категории имеют cardio = 0 по умолчанию', () {
+    test('дефолтный cardio = 1 только у категории «Все тело»', () {
       final categories = <CategoryEntry>[];
 
       for (final name in defaultCategoryNames) {
         final category = CategoryEntry(
           id: name.hashCode,
           name: name,
+          cardio: defaultCardioCategoryNames.contains(name) ? 1 : 0,
         );
         categories.add(category);
       }
 
-      expect(categories.every((c) => c.cardio == 0), isTrue);
+      expect(
+        categories.where((c) => c.cardio == 1).map((c) => c.name),
+        ['Все тело'],
+      );
+      expect(categories.where((c) => c.cardio == 0).length, 6);
     });
 
     test('fromJson с cardio как null ожидает default 0', () {
