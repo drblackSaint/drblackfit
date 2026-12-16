@@ -320,7 +320,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
 
         if (pendingContents != null) {
           try {
-            final decoded = jsonDecode(pendingContents);
+            final decoded = jsonDecode(_stripBom(pendingContents));
             if (decoded is List) {
               _entries = _parseList(decoded);
               _recomputeNextId();
@@ -443,7 +443,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// автоматически.
   Future<List<dynamic>> _decodeOrQuarantine(String contents) async {
     try {
-      final decoded = jsonDecode(contents);
+      final decoded = jsonDecode(_stripBom(contents));
       if (decoded is! List) {
         await _quarantine(contents, reason: 'not a JSON list');
         // app_state — спец-режим: pending не используется, флаг не
@@ -465,6 +465,12 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
       return const [];
     }
   }
+
+  /// Снимает ведущий UTF-8 BOM (U+FEFF) перед `jsonDecode`: `utf8.decode`
+  /// сохраняет BOM в строке как символ, и `jsonDecode` на нём падает.
+  /// В карантин при этом попадает исходное содержимое (с BOM).
+  static String _stripBom(String contents) =>
+      contents.startsWith('\uFEFF') ? contents.substring(1) : contents;
 
   /// Сохраняет битое содержимое в `<base>.corrupt-<timestamp>.json`
   /// рядом с основным файлом.

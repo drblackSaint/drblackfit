@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -75,6 +76,28 @@ void main() {
       final dm = await makeProfileDM();
       expect(dm.getAllEntries().length, 2);
       expect(dm.skippedCount, 0);
+    });
+
+    test('main с ведущим BOM (EF BB BF) грузится без карантина', () async {
+      await File('${tempDir.path}/bom.json').writeAsBytes([
+        0xEF,
+        0xBB,
+        0xBF,
+        ...utf8.encode('[{"id":1,"name":"A"},{"id":2,"name":"B"}]'),
+      ]);
+
+      final dm = await makeProfileDM(fileName: 'bom.json');
+
+      expect(dm.getAllEntries().length, 2);
+      expect(dm.getAllEntries().map((e) => e.name), ['A', 'B']);
+      expect(dm.skippedCount, 0);
+      expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
+      expect(hasCorruptFile(tempDir, 'bom'), isFalse);
+      expect(
+        await File('${tempDir.path}/bom.json.recovery-pending.json').exists(),
+        isFalse,
+      );
     });
 
     test('_nextId = max(id) + 1 после load', () async {
@@ -198,6 +221,41 @@ void main() {
       expect(dm.getAllEntries().first.name, 'pending');
       expect(dm.wasQuarantined, isTrue);
       expect(dm.hasPendingRecovery, isTrue);
+    });
+
+    test('pending с ведущим BOM грузится приоритетно, без .corrupt-',
+        () async {
+      await File('${tempDir.path}/pb.json')
+          .writeAsString('[{"id":1,"name":"main"}]');
+      await File('${tempDir.path}/pb.json.recovery-pending.json').writeAsBytes(
+        [
+          0xEF,
+          0xBB,
+          0xBF,
+          ...utf8.encode('[{"id":2,"name":"pending"}]'),
+        ],
+      );
+
+      final dm = await makeProfileDM(fileName: 'pb.json');
+
+      expect(dm.getAllEntries().length, 1);
+      expect(dm.getAllEntries().single.name, 'pending');
+      expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isFalse);
+      expect(dm.hasPendingRecovery, isTrue);
+      expect(
+        tempDir.listSync().any(
+              (e) =>
+                  e is File &&
+                  e.path.split(RegExp(r'[\\/]')).last
+                      .startsWith('pb.recovery-pending.corrupt-'),
+            ),
+        isFalse,
+      );
+      expect(
+        await File('${tempDir.path}/pb.json.recovery-pending.json').exists(),
+        isTrue,
+      );
     });
 
     test('битый pending → pending закарантинен, main загружен', () async {
