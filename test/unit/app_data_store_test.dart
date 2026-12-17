@@ -22,6 +22,7 @@ import 'package:drblackfit/data/repository_exceptions.dart';
 import 'package:flutter/services.dart';
 import 'package:drblackfit/utils/icon_picker.dart';
 import 'package:drblackfit/utils/backup_manager.dart';
+import 'package:drblackfit/utils/workout_grouping.dart';
 
 import '../support/store_fakes.dart';
 
@@ -1805,6 +1806,257 @@ void main() {
           store.workouts.where((w) => w.date == '2026-09-15').toList();
       expect(copies, hasLength(1));
       expect(copies.single.order, 1);
+    });
+  });
+
+  group('инвариант порядка repeat/from-day', () {
+    List<WorkoutEntry> dayWorkouts(
+      AppDataStore store,
+      String date, {
+      int? profileId,
+    }) {
+      final owner = profileId ?? store.currentProfileId;
+      return store.allWorkouts
+          .where((w) => w.profileId == owner && w.date == date)
+          .toList()
+        ..sort((a, b) {
+          final byOrder = a.order.compareTo(b.order);
+          return byOrder != 0 ? byOrder : a.id.compareTo(b.id);
+        });
+    }
+
+    /// Для дня: `order` — уникальные и непрерывные `1..N`, упражнения идут
+    /// в ожидаемой последовательности (и, если задано, с ожидаемыми весами).
+    void expectDay(
+      AppDataStore store,
+      String date,
+      List<int> expectedExerciseIds, {
+      List<double>? expectedWeights,
+    }) {
+      final entries = dayWorkouts(store, date);
+      expect(
+        entries.map((w) => w.order).toList(),
+        List<int>.generate(entries.length, (i) => i + 1),
+        reason: 'order на $date должен быть уникальным и непрерывным 1..N',
+      );
+      expect(
+        entries.map((w) => w.exerciseId).toList(),
+        expectedExerciseIds,
+        reason: 'последовательность упражнений на $date',
+      );
+      if (expectedWeights != null) {
+        expect(
+          entries.map((w) => w.weight).toList(),
+          expectedWeights,
+          reason: 'веса записей на $date',
+        );
+      }
+    }
+
+    test(
+        'repeatSelectedWorkoutsMulti: дубли в источнике, пустая+занятая цели и повтор даты',
+        () async {
+      final store = await bootstrap();
+      final exA = store.exercises[0].id;
+      final exB = store.exercises[1].id;
+      const sourceDate = '2026-10-10';
+      const emptyTarget = '2026-10-11';
+      const occupiedTarget = '2026-10-12';
+
+      // Порядок хранения не совпадает с order: B(2), A(3), A(1).
+      final b2 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: sourceDate, exerciseId: exB, sets: 3, reps: 10,
+        weight: 60.0, order: 2,
+      ));
+      final a3 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: sourceDate, exerciseId: exA, sets: 3, reps: 10,
+        weight: 70.0, order: 3,
+      ));
+      final a1 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: sourceDate, exerciseId: exA, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+
+      // Занятая цель: своя запись B(order 1) — копии дописываются после.
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: occupiedTarget, exerciseId: exB, sets: 3, reps: 10,
+        weight: 40.0, order: 1,
+      ));
+
+      final added = await store.repeatSelectedWorkoutsMulti(
+        workoutIds: [b2, a3, a1],
+        targetDates: [
+          DateTime(2026, 10, 12),
+          DateTime(2026, 10, 11),
+          DateTime(2026, 10, 12),
+        ],
+      );
+
+      expect(added, 6, reason: '3 выбранных × 2 уникальные даты');
+      expectDay(store, sourceDate, [exA, exB, exA],
+          expectedWeights: [50.0, 60.0, 70.0]);
+      expectDay(store, emptyTarget, [exA, exB, exA],
+          expectedWeights: [50.0, 60.0, 70.0]);
+      expectDay(store, occupiedTarget, [exB, exA, exB, exA],
+          expectedWeights: [40.0, 50.0, 60.0, 70.0]);
+      expect(
+        store.workouts
+            .where((w) => w.date == emptyTarget)
+            .every((w) => !w.isExec),
+        isTrue,
+      );
+
+      // Группировка по первому появлению: порядок групп и записей внутри.
+      final groupsEmpty =
+          groupWorkoutEntriesByExercise(dayWorkouts(store, emptyTarget));
+      expect(groupsEmpty.map((g) => g.exerciseId).toList(), [exA, exB]);
+      expect(groupsEmpty.first.items.map((w) => w.weight).toList(),
+          [50.0, 70.0]);
+      final groupsOccupied =
+          groupWorkoutEntriesByExercise(dayWorkouts(store, occupiedTarget));
+      expect(groupsOccupied.map((g) => g.exerciseId).toList(), [exB, exA]);
+      expect(groupsOccupied.first.items.map((w) => w.weight).toList(),
+          [40.0, 60.0]);
+    });
+
+    test(
+        'repeatSelectedWorkoutsMulti: несколько исходных дней × пустая и занятая цели',
+        () async {
+      final store = await bootstrap();
+      final exA = store.exercises[0].id;
+      final exB = store.exercises[1].id;
+      final exC = store.exercises[2].id;
+      const day1 = '2026-10-01';
+      const day2 = '2026-10-03';
+      const emptyTarget = '2026-10-05';
+      const occupiedTarget = '2026-10-06';
+
+      // День 1: A(1), B(2); кладём B раньше A.
+      final d1b = await store.addWorkout(WorkoutEntry(
+        id: 0, date: day1, exerciseId: exB, sets: 3, reps: 10,
+        weight: 60.0, order: 2,
+      ));
+      final d1a = await store.addWorkout(WorkoutEntry(
+        id: 0, date: day1, exerciseId: exA, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+      // День 2: C(1), A(2); кладём A раньше C.
+      final d2a = await store.addWorkout(WorkoutEntry(
+        id: 0, date: day2, exerciseId: exA, sets: 3, reps: 10,
+        weight: 70.0, order: 2,
+      ));
+      final d2c = await store.addWorkout(WorkoutEntry(
+        id: 0, date: day2, exerciseId: exC, sets: 3, reps: 10,
+        weight: 80.0, order: 1,
+      ));
+      // Занятая цель: своя C(order 1) — копии идут после неё.
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: occupiedTarget, exerciseId: exC, sets: 3, reps: 10,
+        weight: 30.0, order: 1,
+      ));
+
+      final added = await store.repeatSelectedWorkoutsMulti(
+        workoutIds: [d1b, d1a, d2a, d2c],
+        targetDates: [DateTime(2026, 10, 6), DateTime(2026, 10, 5)],
+      );
+
+      expect(added, 8, reason: '4 выбранных × 2 даты');
+      expectDay(store, day1, [exA, exB], expectedWeights: [50.0, 60.0]);
+      expectDay(store, day2, [exC, exA], expectedWeights: [80.0, 70.0]);
+      // Хронология источника: день 1 (A50,B60), затем день 2 (C80,A70).
+      expectDay(store, emptyTarget, [exA, exB, exC, exA],
+          expectedWeights: [50.0, 60.0, 80.0, 70.0]);
+      expectDay(store, occupiedTarget, [exC, exA, exB, exC, exA],
+          expectedWeights: [30.0, 50.0, 60.0, 80.0, 70.0]);
+    });
+
+    test(
+        'repeatLastWorkoutMulti: последний день с дублями × ранняя/пустая/занятая цели',
+        () async {
+      final store = await bootstrap();
+      final exA = store.exercises[0].id;
+      final exB = store.exercises[1].id;
+
+      // Ранний день — источник для ранней цели.
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-01', exerciseId: exA, sets: 3, reps: 10,
+        weight: 10.0, order: 1,
+      ));
+      // Последний день перед остальными целями: A(1), B(2), A(3);
+      // в памяти лежит не по порядку.
+      final lastB = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: exB, sets: 3, reps: 10,
+        weight: 60.0, order: 2,
+      ));
+      final lastA3 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: exA, sets: 3, reps: 10,
+        weight: 70.0, order: 3,
+      ));
+      final lastA1 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: exA, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+      expect([lastB, lastA3, lastA1], everyElement(greaterThan(0)));
+
+      // Занятая цель: своя B(order 1).
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-15', exerciseId: exB, sets: 3, reps: 10,
+        weight: 40.0, order: 1,
+      ));
+
+      final added = await store.repeatLastWorkoutMulti(targetDates: [
+        DateTime(2026, 9, 5),
+        DateTime(2026, 9, 15),
+        DateTime(2026, 9, 12),
+        DateTime(2026, 8, 1), // раньше всех записей — no-op
+      ]);
+
+      // 09-05: 1 (A10); 09-12: 3 (A50,B60,A70); 09-15: 3 после B40.
+      expect(added, 7);
+      expect(store.workouts.where((w) => w.date == '2026-08-01'), isEmpty);
+      expectDay(store, '2026-09-01', [exA], expectedWeights: [10.0]);
+      expectDay(store, '2026-09-10', [exA, exB, exA],
+          expectedWeights: [50.0, 60.0, 70.0]);
+      expectDay(store, '2026-09-05', [exA], expectedWeights: [10.0]);
+      expectDay(store, '2026-09-12', [exA, exB, exA],
+          expectedWeights: [50.0, 60.0, 70.0]);
+      expectDay(store, '2026-09-15', [exB, exA, exB, exA],
+          expectedWeights: [40.0, 50.0, 60.0, 70.0]);
+    });
+
+    test(
+        'addWorkoutsBatch (from-day): порядок позиций × пустая и занятая цели',
+        () async {
+      final store = await bootstrap();
+      final exA = store.exercises[0].id;
+      final exB = store.exercises[1].id;
+      const emptyTarget = '2026-11-11';
+      const occupiedTarget = '2026-11-12';
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: occupiedTarget, exerciseId: exB, sets: 3, reps: 10,
+        weight: 40.0, order: 1,
+      ));
+
+      // Как строит WorkoutTable._showEntryDialog: даты снаружи, planned
+      // внутри, у всех order: 0 — store назначает последовательно по дате.
+      final planned = [(exA, 50.0), (exB, 60.0), (exA, 70.0)];
+      final entries = <WorkoutEntry>[];
+      for (final date in [emptyTarget, occupiedTarget]) {
+        for (final (exId, weight) in planned) {
+          entries.add(WorkoutEntry(
+            id: 0, date: date, exerciseId: exId, sets: 3, reps: 10,
+            weight: weight, order: 0,
+          ));
+        }
+      }
+
+      final added = await store.addWorkoutsBatch(entries);
+
+      expect(added, 6);
+      expectDay(store, emptyTarget, [exA, exB, exA],
+          expectedWeights: [50.0, 60.0, 70.0]);
+      expectDay(store, occupiedTarget, [exB, exA, exB, exA],
+          expectedWeights: [40.0, 50.0, 60.0, 70.0]);
     });
   });
 

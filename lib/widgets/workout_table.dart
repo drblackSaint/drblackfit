@@ -1103,6 +1103,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
       context: context,
       builder: (dialogContext) => _RepeatDateDialog(
         initialDate: DateTime.now(),
+        pickDate: widget.pickDate,
         title: 'Повторить выбранные?',
         description:
             'Будет скопировано упражнений: $count.\n'
@@ -1174,6 +1175,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
       context: context,
       builder: (dialogContext) => _RepeatDateDialog(
         initialDate: DateTime.now(),
+        pickDate: widget.pickDate,
         title: 'Повторить тренировку?',
         description:
             'Будет скопирована последняя тренировка строго до выбранной даты.',
@@ -2152,6 +2154,10 @@ class _RepeatDateDialog extends StatefulWidget {
   final String title;
   final String description;
 
+  /// Тестовый шов выбора даты (как у `WorkoutEntryDialog`); `null` —
+  /// обычный `showDatePicker` через [_showDatePickerRu].
+  final PickDate? pickDate;
+
   /// Сколько записей уже есть на выбранной дате.
   /// Используется для [summaryBuilder] и в самом диалоге не рендерится.
   final int Function(DateTime picked) targetCountBuilder;
@@ -2166,6 +2172,7 @@ class _RepeatDateDialog extends StatefulWidget {
     required this.description,
     required this.targetCountBuilder,
     required this.summaryBuilder,
+    this.pickDate,
   });
 
   @override
@@ -2185,11 +2192,14 @@ class _RepeatDateDialogState extends State<_RepeatDateDialog> {
     _dates = [widget.initialDate];
   }
 
+  Future<DateTime?> _pick(DateTime initialDate) {
+    final override = widget.pickDate;
+    if (override != null) return override(context, initialDate);
+    return _showDatePickerRu(context: context, initialDate: initialDate);
+  }
+
   Future<void> _changeFirstDate() async {
-    final newDate = await _showDatePickerRu(
-      context: context,
-      initialDate: _dates.first,
-    );
+    final newDate = await _pick(_dates.first);
     if (newDate != null && mounted) {
       setState(() {
         _dates = [
@@ -2201,10 +2211,7 @@ class _RepeatDateDialogState extends State<_RepeatDateDialog> {
   }
 
   Future<void> _addDate() async {
-    final picked = await _showDatePickerRu(
-      context: context,
-      initialDate: _dates.last,
-    );
+    final picked = await _pick(_dates.last);
     if (picked == null || !mounted) return;
     if (_dates.any((d) => _fmt(d) == _fmt(picked))) return;
     setState(() => _dates = [..._dates, picked]..sort());

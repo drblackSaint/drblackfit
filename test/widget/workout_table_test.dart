@@ -1278,6 +1278,169 @@ void main() {
 
       await drainSnackBarTimers(tester);
     });
+
+    testWidgets(
+        'выбранные на 2 даты (пустая + занятая): порядок, группы и раскрытые копии',
+        (tester) async {
+      // Высокий viewport: все дни/группы/карточки строятся без скролла,
+      // поэтому можно сравнивать их вертикальный порядок.
+      tester.view.physicalSize = const Size(900, 3000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final exA = store.exercises[0].id;
+      final exB = store.exercises[1].id;
+      final now = DateTime.now();
+      final base = DateTime(now.year, now.month, now.day);
+      final day1 = base.add(const Duration(days: 1));
+      final day2 = base.add(const Duration(days: 2));
+      String fmt(DateTime d) => DateFormat('yyyy-MM-dd').format(d);
+      final date1 = fmt(day1);
+      final date2 = fmt(day2);
+
+      // Источник на сегодня (день раскрыт `_init` автоматически):
+      // A50(1), B60(2), A70(3), B80(4). Кладём не в порядке order,
+      // чтобы повтор зависел от сортировки store, а не от порядка id.
+      final b4 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: today(), exerciseId: exB, sets: 3, reps: 10,
+        weight: 80.0, order: 4,
+      ));
+      final b2 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: today(), exerciseId: exB, sets: 3, reps: 10,
+        weight: 60.0, order: 2,
+      ));
+      final a3 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: today(), exerciseId: exA, sets: 3, reps: 10,
+        weight: 70.0, order: 3,
+      ));
+      final a1 = await store.addWorkout(WorkoutEntry(
+        id: 0, date: today(), exerciseId: exA, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+      expect([b4, b2, a3, a1], everyElement(greaterThan(0)));
+
+      // Занятая цель: B40(order 1) — копии должны дописаться после неё.
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: date2, exerciseId: exB, sets: 3, reps: 10,
+        weight: 40.0, order: 1,
+      ));
+
+      var pickIndex = 0;
+      final picks = [day1, day2];
+      await tester.pumpWidget(wrap(pickDate: (context, initial) async {
+        if (pickIndex >= picks.length) return null;
+        return picks[pickIndex++];
+      }));
+      await tester.pumpAndSettle();
+
+      // Группы A и B в сегодняшнем дне свёрнуты по умолчанию — раскрываем.
+      await ensureWorkoutGroupExpanded(tester, today(), exA);
+      await ensureWorkoutGroupExpanded(tester, today(), exB);
+
+      Future<void> selectCard(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.pumpAndSettle();
+        await tester.tap(finder);
+        await tester.pump(
+          const Duration(milliseconds: kCardSingleTapDelayMs + 50),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      // По два экземпляра A и B — выделяем все четыре.
+      final aCards = find.text(store.exercises[0].name);
+      final bCards = find.text(store.exercises[1].name);
+      expect(aCards, findsNWidgets(2));
+      expect(bCards, findsNWidgets(2));
+      await selectCard(aCards.at(0));
+      await selectCard(aCards.at(1));
+      await selectCard(bCards.at(0));
+      await selectCard(bCards.at(1));
+
+      await tapRepeat(tester);
+      expect(find.text('Повторить выбранные?'), findsOneWidget);
+      expect(find.textContaining('Будет скопировано упражнений: 4'),
+          findsOneWidget);
+
+      // Меняем первую дату (сегодня) на day1 через тестовый шов pickDate.
+      await tester.tap(find.widgetWithText(OutlinedButton, today()));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(OutlinedButton, date1), findsOneWidget);
+
+      // Добавляем вторую дату day2.
+      await tester.tap(find.text('Ещё дата'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('repeatDateDialog_chip|$date2')),
+          findsOneWidget);
+      expect(find.textContaining('На $date2 уже есть 1 запись'),
+          findsOneWidget);
+
+      await tester.tap(find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Повторить'),
+      ));
+      await tester.pumpAndSettle();
+
+      // Store: на пустой day1 — 4 копии по (date, order) источника;
+      // на занятой day2 — существующая B40, затем копии.
+      List<WorkoutEntry> on(String d) =>
+          store.workouts.where((w) => w.date == d).toList()
+            ..sort((x, y) => x.order.compareTo(y.order));
+      expect(on(date1).map((w) => w.order).toList(), [1, 2, 3, 4]);
+      expect(on(date1).map((w) => w.exerciseId).toList(),
+          [exA, exB, exA, exB]);
+      expect(on(date1).map((w) => w.weight).toList(),
+          [50.0, 60.0, 70.0, 80.0]);
+      expect(on(date2).map((w) => w.order).toList(), [1, 2, 3, 4, 5]);
+      expect(on(date2).map((w) => w.exerciseId).toList(),
+          [exB, exA, exB, exA, exB]);
+      expect(on(date2).map((w) => w.weight).toList(),
+          [40.0, 50.0, 60.0, 70.0, 80.0]);
+      expect(find.text('Добавлено упражнений: 8'), findsOneWidget);
+
+      // Группы целевых дат раскрыты (`expandGroups: true`): порядок
+      // заголовков — по первому появлению в порядке order.
+      Finder header(String d, int ex) =>
+          find.byKey(ValueKey('workoutGroup|$d|$ex'));
+      expect(header(date1, exA), findsOneWidget);
+      expect(header(date1, exB), findsOneWidget);
+      expect(tester.getTopLeft(header(date1, exA)).dy,
+          lessThan(tester.getTopLeft(header(date1, exB)).dy));
+      expect(header(date2, exA), findsOneWidget);
+      expect(header(date2, exB), findsOneWidget);
+      expect(tester.getTopLeft(header(date2, exB)).dy,
+          lessThan(tester.getTopLeft(header(date2, exA)).dy));
+
+      // Внутри групп записи идут по order: проверяем по весу (RichText).
+      Finder weightIn(String d, int ex, String weight) => find.descendant(
+            of: find.byKey(ValueKey('workoutGroupChildren|$d|$ex')),
+            matching: find.textContaining('$weight кг', findRichText: true),
+          );
+      double top(String d, int ex, String weight) =>
+          tester.getTopLeft(weightIn(d, ex, weight)).dy;
+
+      // day1, группа A: 50(order 1) → 70(order 3); B: 60(2) → 80(4).
+      expect(weightIn(date1, exA, '50.0'), findsOneWidget);
+      expect(weightIn(date1, exA, '70.0'), findsOneWidget);
+      expect(top(date1, exA, '50.0'), lessThan(top(date1, exA, '70.0')));
+      expect(weightIn(date1, exB, '60.0'), findsOneWidget);
+      expect(weightIn(date1, exB, '80.0'), findsOneWidget);
+      expect(top(date1, exB, '60.0'), lessThan(top(date1, exB, '80.0')));
+
+      // day2, группа B: существующая 40(1) → 60(3) → 80(5).
+      expect(weightIn(date2, exB, '40.0'), findsOneWidget);
+      expect(weightIn(date2, exB, '60.0'), findsOneWidget);
+      expect(weightIn(date2, exB, '80.0'), findsOneWidget);
+      expect(top(date2, exB, '40.0'), lessThan(top(date2, exB, '60.0')));
+      expect(top(date2, exB, '60.0'), lessThan(top(date2, exB, '80.0')));
+      // day2, группа A: 50(order 2) → 70(order 4).
+      expect(weightIn(date2, exA, '50.0'), findsOneWidget);
+      expect(weightIn(date2, exA, '70.0'), findsOneWidget);
+      expect(top(date2, exA, '50.0'), lessThan(top(date2, exA, '70.0')));
+
+      await drainSnackBarTimers(tester);
+    });
   });
 
     // ──────────────────────────────────────────────────────────────
