@@ -424,6 +424,222 @@ void main() {
     });
   });
 
+  // ==================== Импортированный день: массив не по position ====================
+
+  group('импортированный день: операции идут по порядку position', () {
+    late List<int> ex; // [A, B, C]; A — position 1, B — 2, C — 3.
+
+    /// Как после импорта: в массиве [B(pos2), A(pos1), C(pos3)], а UI
+    /// показывает [A, B, C]. Все индексы в дереве — из отображаемого списка.
+    Future<void> seedUnsortedDay() async {
+      ex = [
+        store.exercises[0].id,
+        store.exercises[1].id,
+        store.exercises[2].id,
+      ];
+      await store.addTrainingDay(TrainingDayEntry(
+        id: 0,
+        name: 'TestDay',
+        exercises: [
+          PlannedExercise(
+            id: 0,
+            exerciseId: ex[1],
+            sets: 4,
+            reps: 8,
+            weight: 60.0,
+            position: 2,
+          ),
+          PlannedExercise(
+            id: 0,
+            exerciseId: ex[0],
+            sets: 3,
+            reps: 10,
+            weight: 50.0,
+            position: 1,
+          ),
+          PlannedExercise(
+            id: 0,
+            exerciseId: ex[2],
+            sets: 5,
+            reps: 5,
+            weight: 70.0,
+            position: 3,
+          ),
+        ],
+        comment: 'импорт',
+      ));
+    }
+
+    List<PlannedExercise> byPosition(TrainingDayEntry day) =>
+        List<PlannedExercise>.from(day.exercises)
+          ..sort((a, b) => a.position.compareTo(b.position));
+
+    Finder exerciseTile(int exerciseId) {
+      final name = store.exercises
+          .firstWhere((e) => e.id == exerciseId)
+          .name;
+      return find.ancestor(
+        of: find.text(name),
+        matching: find.byType(ListTile),
+      );
+    }
+
+    testWidgets('«Переместить вниз» двигает отображаемое упражнение',
+        (tester) async {
+      await seedUnsortedDay();
+      await openDay(tester);
+
+      // В UI первым показан A (position 1), хотя в массиве он второй.
+      await tester.longPress(exerciseTile(ex[0]));
+      await tester.pumpAndSettle();
+      expect(find.text('Переместить вниз'), findsOneWidget);
+      await tester.tap(find.text('Переместить вниз'));
+      await tester.pumpAndSettle();
+
+      final after = byPosition(store.trainingDays.single);
+      expect(
+        after.map((e) => e.exerciseId).toList(),
+        [ex[1], ex[0], ex[2]],
+      );
+      expect(after.map((e) => e.position).toList(), [1, 2, 3]);
+      expect(store.trainingDays.single.comment, 'импорт');
+    });
+
+    testWidgets('«Переместить вверх» двигает отображаемое упражнение',
+        (tester) async {
+      await seedUnsortedDay();
+      await openDay(tester);
+
+      // B показан вторым (index 1), но в сыром массиве лежит первым.
+      await tester.longPress(exerciseTile(ex[1]));
+      await tester.pumpAndSettle();
+      expect(find.text('Переместить вверх'), findsOneWidget);
+      await tester.tap(find.text('Переместить вверх'));
+      await tester.pumpAndSettle();
+
+      final after = byPosition(store.trainingDays.single);
+      expect(
+        after.map((e) => e.exerciseId).toList(),
+        [ex[1], ex[0], ex[2]],
+      );
+      expect(after.map((e) => e.position).toList(), [1, 2, 3]);
+      expect(store.trainingDays.single.comment, 'импорт');
+    });
+
+    testWidgets('редактирование меняет отображаемое упражнение, не подменяя чужое',
+        (tester) async {
+      await seedUnsortedDay();
+      await openDay(tester);
+
+      final editInTile = find.descendant(
+        of: exerciseTile(ex[0]),
+        matching: find.byIcon(Icons.edit),
+      );
+      await tester.tap(editInTile);
+      await tester.pumpAndSettle();
+
+      final weightField = find
+          .ancestor(
+            of: find.text('Вес (кг)'),
+            matching: find.byType(TextField),
+          )
+          .first;
+      await tester.ensureVisible(weightField);
+      await tester.pumpAndSettle();
+      await tester.enterText(weightField, '55');
+      await tester.pump();
+      await tester.ensureVisible(find.widgetWithText(TextButton, 'Сохранить'));
+      await tester.tap(find.widgetWithText(TextButton, 'Сохранить'));
+      await tester.pumpAndSettle();
+
+      final after = byPosition(store.trainingDays.single);
+      expect(
+        after.map((e) => e.exerciseId).toList(),
+        [ex[0], ex[1], ex[2]],
+      );
+      expect(after.map((e) => e.position).toList(), [1, 2, 3]);
+      expect(after[0].weight, 55.0);
+      expect(after[1].weight, 60.0, reason: 'вес B не должен измениться');
+      expect(store.trainingDays.single.comment, 'импорт');
+    });
+
+    testWidgets('удаление удаляет отображаемое упражнение', (tester) async {
+      await seedUnsortedDay();
+      await openDay(tester);
+
+      final deleteInTile = find.descendant(
+        of: exerciseTile(ex[0]),
+        matching: find.byIcon(Icons.delete),
+      );
+      await tester.tap(deleteInTile);
+      await tester.pumpAndSettle();
+
+      final after = byPosition(store.trainingDays.single);
+      expect(after.map((e) => e.exerciseId).toList(), [ex[1], ex[2]]);
+      expect(after.map((e) => e.position).toList(), [1, 2]);
+      expect(store.trainingDays.single.comment, 'импорт');
+    });
+
+    testWidgets('добавление упражнения сохраняет порядок существующих',
+        (tester) async {
+      await seedUnsortedDay();
+      await openDay(tester);
+
+      await tester.tap(find.text('Добавить упражнение'));
+      await tester.pumpAndSettle();
+
+      // Диалог по умолчанию выбирает первое упражнение справочника (A);
+      // новое упражнение должно добавиться в конец, не перевернув день.
+      final weightField = find
+          .ancestor(
+            of: find.text('Вес (кг)'),
+            matching: find.byType(TextField),
+          )
+          .first;
+      await tester.ensureVisible(weightField);
+      await tester.pumpAndSettle();
+      await tester.enterText(weightField, '40');
+      await tester.pump();
+      await tester.ensureVisible(find.widgetWithText(TextButton, 'Добавить'));
+      await tester.tap(find.widgetWithText(TextButton, 'Добавить'));
+      await tester.pumpAndSettle();
+
+      final after = byPosition(store.trainingDays.single);
+      expect(
+        after.map((e) => e.exerciseId).toList(),
+        [ex[0], ex[1], ex[2], ex[0]],
+      );
+      expect(after.map((e) => e.position).toList(), [1, 2, 3, 4]);
+      expect(after.last.weight, 40.0);
+      expect(store.trainingDays.single.comment, 'импорт');
+    });
+
+    testWidgets('копия дня сохраняет порядок position', (tester) async {
+      await seedUnsortedDay();
+      final original = store.trainingDays.single;
+      await openDay(tester);
+
+      await tester.longPress(find.text('TestDay'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Создать копию'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.widgetWithText(TextButton, 'Добавить'));
+      await tester.tap(find.widgetWithText(TextButton, 'Добавить'));
+      await tester.pumpAndSettle();
+
+      expect(store.trainingDays.length, 2);
+      final copy = store.trainingDays.firstWhere((d) => d.id != original.id);
+      final after = byPosition(copy);
+      expect(
+        after.map((e) => e.exerciseId).toList(),
+        [ex[0], ex[1], ex[2]],
+      );
+      expect(after.map((e) => e.position).toList(), [1, 2, 3]);
+      expect(copy.comment, 'импорт');
+    });
+  });
+
   // ==================== Phase 5: canMutate / safeStoreCall ====================
 
   /// Гасит активный SnackBar: иначе на teardown останется pending Timer

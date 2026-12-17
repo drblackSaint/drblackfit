@@ -109,7 +109,9 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
   Future<void> _moveExerciseUp(
       TrainingDayEntry day, PlannedExercise exercise, int currentIndex) async {
     if (currentIndex == 0) return;
-    final updatedExercises = List<PlannedExercise>.from(day.exercises);
+    // `currentIndex` — из отображаемого списка (по `position`), поэтому
+    // менять нужно его же: сырой массив после импорта может быть не отсортирован.
+    final updatedExercises = _sortedExercises(day.exercises);
     final temp = updatedExercises[currentIndex];
     updatedExercises[currentIndex] = updatedExercises[currentIndex - 1];
     updatedExercises[currentIndex - 1] = temp;
@@ -119,7 +121,7 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
   Future<void> _moveExerciseDown(
       TrainingDayEntry day, PlannedExercise exercise, int currentIndex) async {
     if (currentIndex == day.exercises.length - 1) return;
-    final updatedExercises = List<PlannedExercise>.from(day.exercises);
+    final updatedExercises = _sortedExercises(day.exercises);
     final temp = updatedExercises[currentIndex];
     updatedExercises[currentIndex] = updatedExercises[currentIndex + 1];
     updatedExercises[currentIndex + 1] = temp;
@@ -200,7 +202,8 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
       context: context,
       store: _store,
       initialName: '${day.name} (копия)',
-      initialExercises: day.exercises,
+      // Копия повторяет видимый порядок дня, а не сырой массив после импорта.
+      initialExercises: _sortedExercises(day.exercises),
       initialCategoryId: day.categoryId,
       initialComment: day.comment,
     );
@@ -270,7 +273,8 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
       exerciseIsCardio: _exerciseIsCardio,
     );
     if (edited != null) {
-      final updatedExercises = List<PlannedExercise>.from(day.exercises);
+      // `index` — из отображаемого списка по `position` (см. build).
+      final updatedExercises = _sortedExercises(day.exercises);
       updatedExercises[index] = edited;
       await _updateDayExercises(day, updatedExercises);
     }
@@ -482,8 +486,10 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
                                                           Icons.delete,
                                                           color: Colors.red),
                                                       onPressed: () async {
+                                                        // `idx` — из отображаемого
+                                                        // списка по `position`.
                                                         final updatedExercises =
-                                                            List<PlannedExercise>.from(
+                                                            _sortedExercises(
                                                                 day.exercises);
                                                         updatedExercises
                                                             .removeAt(idx);
@@ -512,8 +518,11 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
                                                     _exerciseIsCardio,
                                               );
                                               if (newExercise != null) {
+                                                // Новый список — в отображаемом
+                                                // порядке: reindexPositions ниже
+                                                // иначе переставил бы существующих.
                                                 final updatedExercises =
-                                                    List<PlannedExercise>.from(
+                                                    _sortedExercises(
                                                         day.exercises);
                                                 final maxPos =
                                                     updatedExercises.isEmpty
