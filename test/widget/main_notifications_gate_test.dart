@@ -1,9 +1,11 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
 
+import 'package:drblackfit/constants.dart';
 import 'package:drblackfit/data/data_manager.dart';
 import 'package:drblackfit/main.dart';
 import 'package:drblackfit/repositories/app_data_store.dart';
@@ -134,5 +136,28 @@ void main() {
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  testWidgets('меню «О программе» показывает версию из kAppVersion',
+      (tester) async {
+    await pumpApp(tester, true);
+    await tester.pumpAndSettle();
+
+    // Сам пункт меню уже покрыт UI; здесь проверяем содержимое диалога.
+    final menu = tester.widget<PopupMenuButton<String>>(
+      find.byType(PopupMenuButton<String>),
+    );
+    menu.onSelected!('about');
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.text('О программе'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('Версия $kAppVersion'),
+      ),
+      findsOneWidget,
+    );
   });
 }

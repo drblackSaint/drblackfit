@@ -13,6 +13,12 @@ const String kDayCategoriesFileName = 'day_categories.json';
 const String kProfilesFileName = 'profiles.json';
 const String kAppStateFileName = 'app_state.json';
 
+/// Версия приложения для «О программе».
+///
+/// Должна совпадать с `version` в `pubspec.yaml` без суффикса сборки `+N`;
+/// синхронность проверяет `test/unit/app_version_test.dart`.
+const String kAppVersion = '0.9.5';
+
 /// Имя дефолтного профиля, который создаёт `_populateIfNeeded` на
 /// свежей установке. Одна точка правды: используется и при создании
 /// профиля, и в `AppDataStore.hasBackupWorthyData` (эвристика

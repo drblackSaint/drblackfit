@@ -322,7 +322,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                         content: const Text(
                             'Журнал тренировок без ИИ и всего модного, просто журнал.\n'
                             'Просто тренировок.\n'
-                            'Версия 0.9.4\n'
+                            'Версия $kAppVersion\n'
                             'Разработано drblack с Flutter и DeepSeek\n'
                             'Раздается бесплатно, поддержки не будет)) '
                             'Если появятся фичи - будут обновления.\n'
