@@ -158,7 +158,7 @@ void main() {
       expect(keys.length, 20);
     });
 
-    test('явные order > 0 сохраняются; implicit получают уникальные порядковые числа',
+    test('уникальные явные order > 0 сохраняются; занятый и implicit получают свободные order',
         () async {
       final store = await AppDataStore.createForTesting();
       final dateStr = DateFormat('yyyy-MM-dd').format(DateTime(2024, 7, 1));
@@ -174,7 +174,7 @@ void main() {
           sets: 3,
           reps: 10,
           weight: 20,
-          order: 5, // явное — должно сохраниться
+          order: 5, // первое явное 5 — свободно, сохраняется
         ),
         WorkoutEntry(
           id: 0,
@@ -183,7 +183,7 @@ void main() {
           sets: 3,
           reps: 10,
           weight: 20,
-          order: 5, // ещё одно явное 5 → тоже сохраняется
+          order: 5, // второе явное 5 занято → следующий свободный order
         ),
       ];
       await store.addWorkoutsBatch(entries);
@@ -191,15 +191,10 @@ void main() {
       final inDay = store.workouts.where((w) => w.date == dateStr).toList();
       expect(inDay.length, 4);
 
-      // Явные order > 0 сохраняются.
-      final explicitOrders = inDay.where((w) => w.order == 5).map((w) => w.order).toList();
-      expect(explicitOrders.length, 2, reason: 'оба явных order=5 сохранены');
-
-      // Implicit записи (без явного order) получили уникальные порядковые числа >= 1.
-      final implicit = inDay.where((w) => w.order != 5).toList();
-      expect(implicit.length, 2);
-      expect(implicit.map((w) => w.order).toSet().length, 2, reason: 'implicit order уникальны');
-      expect(implicit.every((w) => w.order >= 1), isTrue);
+      final ordersById = {for (final w in inDay) w.id: w.order};
+      expect(ordersById, {1: 1, 2: 2, 3: 5, 4: 6});
+      expect(ordersById.values.toSet().length, 4,
+          reason: 'order уникальны в пределах (profileId, date)');
     });
 
     test('фильтрация по диапазону дат верна при тысячах записей', () async {

@@ -1722,9 +1722,18 @@ class AppDataStore extends ChangeNotifier {
           ? _currentProfileId
           : entry.profileId;
       // 04-storage.md: order назначается max(order) + 1 в пределах
-      // (profileId, date), если вызывающий не задал order ≥ 1.
-      final order = entry.order > 0
-          ? entry.order
+      // (profileId, date), если вызывающий не задал свободный order ≥ 1.
+      final requestedOrder = entry.order;
+      final orderTaken =
+          requestedOrder > 0 &&
+          _workouts.any(
+            (w) =>
+                w.profileId == profileId &&
+                w.date == entry.date &&
+                w.order == requestedOrder,
+          );
+      final order = requestedOrder > 0 && !orderTaken
+          ? requestedOrder
           : _nextWorkoutOrder(profileId, entry.date);
       final withProfile = entry.copyWith(profileId: profileId, order: order);
       final id = await _workoutManager.addEntry(withProfile);
@@ -1745,21 +1754,34 @@ class AppDataStore extends ChangeNotifier {
       if (entries.isEmpty) return 0;
 
       final nextOrderCache = <String, int>{};
+      final usedOrders = <String, Set<int>>{};
       final normalized = <WorkoutEntry>[];
       for (final e in entries) {
         final profileId = e.profileId == -1 ? _currentProfileId : e.profileId;
         final key = '$profileId|${e.date}';
+        final used = usedOrders.putIfAbsent(
+          key,
+          () => {
+            for (final w in _workouts)
+              if (w.profileId == profileId && w.date == e.date) w.order,
+          },
+        );
+        var nextOrder =
+            nextOrderCache[key] ?? _nextWorkoutOrder(profileId, e.date);
         int order;
-        if (e.order > 0) {
+        if (e.order > 0 && !used.contains(e.order)) {
           order = e.order;
-          final cached = nextOrderCache[key];
-          if (cached == null || order >= cached) {
-            nextOrderCache[key] = order + 1;
-          }
         } else {
-          order = nextOrderCache[key] ?? _nextWorkoutOrder(profileId, e.date);
-          nextOrderCache[key] = order + 1;
+          // order == 0 или явный order уже занят (в БД/раньше в batch):
+          // выдаём следующий свободный, чтобы не допустить дубль order.
+          order = nextOrder;
+          while (used.contains(order)) {
+            order++;
+          }
         }
+        used.add(order);
+        if (order >= nextOrder) nextOrder = order + 1;
+        nextOrderCache[key] = nextOrder;
         normalized.add(e.copyWith(profileId: profileId, order: order));
       }
 
@@ -1844,10 +1866,34 @@ class AppDataStore extends ChangeNotifier {
   );
 
   /// Восстанавливает запись журнала после Undo, сохраняя её id.
+  ///
+  /// Если исходный `order` уже занят (например, пока запись была удалена,
+  /// на тот же слот добавили новую), восстановленная запись получает
+  /// следующий свободный `order` — уникальность `(profileId, date)` важнее.
   Future<void> restoreWorkout(WorkoutEntry entry) => _mutateVoid(
     touches: [_workoutManager],
     op: () async {
-      await _workoutManager.insertEntry(entry);
+      final profileId = entry.profileId == -1
+          ? _currentProfileId
+          : entry.profileId;
+      final requestedOrder = entry.order;
+      final orderTaken =
+          requestedOrder > 0 &&
+          _workouts.any(
+            (w) =>
+                w.profileId == profileId &&
+                w.date == entry.date &&
+                w.order == requestedOrder,
+          );
+      final restored = requestedOrder <= 0 || orderTaken
+          ? entry.copyWith(
+              profileId: profileId,
+              order: _nextWorkoutOrder(profileId, entry.date),
+            )
+          : (entry.profileId == -1
+                ? entry.copyWith(profileId: profileId)
+                : entry);
+      await _workoutManager.insertEntry(restored);
       await refreshWorkouts();
     },
   );

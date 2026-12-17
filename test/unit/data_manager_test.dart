@@ -639,6 +639,210 @@ void main() {
     });
   });
 
+  // ========== откат памяти при ошибке сохранения ==========
+
+  group('откат памяти при ошибке _saveData', () {
+    Future<void> expectSaveFails(
+      String fileName,
+      Future<void> Function() call,
+    ) async {
+      // Каталог на месте tmp-файла: writeAsString/rename падают и на Windows.
+      final blocker = Directory('${tempDir.path}/$fileName.tmp');
+      await blocker.create();
+      try {
+        await expectLater(
+          call(),
+          throwsA(
+            isA<RepositoryIoException>().having(
+              (e) => e.operation,
+              'operation',
+              'save',
+            ),
+          ),
+        );
+      } finally {
+        await blocker.delete(recursive: true);
+      }
+    }
+
+    test('addEntry: откат _entries и _nextId', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_add.json');
+      await dm.addEntry(ProfileEntry(id: 0, name: 'A'));
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_add.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_add.json',
+        () => dm.addEntry(ProfileEntry(id: 0, name: 'B')),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_add.json').readAsString(),
+        beforeDisk,
+      );
+      expect(await dm.addEntry(ProfileEntry(id: 0, name: 'C')), 2);
+    });
+
+    test('insertEntry: откат записи и _nextId', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_insert.json');
+      await dm.addEntry(ProfileEntry(id: 0, name: 'A'));
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_insert.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_insert.json',
+        () => dm.insertEntry(ProfileEntry(id: 10, name: 'Undo')),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_insert.json').readAsString(),
+        beforeDisk,
+      );
+      expect(await dm.addEntry(ProfileEntry(id: 0, name: 'B')), 2);
+    });
+
+    test('insertAll: откат записей, _nextId и id входных объектов', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_insertall.json');
+      await dm.addEntry(ProfileEntry(id: 0, name: 'A'));
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File(
+        '${tempDir.path}/rollback_insertall.json',
+      ).readAsString();
+      final zeroId = ProfileEntry(id: 0, name: 'B');
+      final withId = ProfileEntry(id: 5, name: 'C');
+
+      await expectSaveFails(
+        'rollback_insertall.json',
+        () => dm.insertAll([zeroId, withId]),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(zeroId.id, 0, reason: 'входной объект не должен остаться с id');
+      expect(withId.id, 5, reason: 'id существующей записи не меняется');
+      expect(
+        await File('${tempDir.path}/rollback_insertall.json').readAsString(),
+        beforeDisk,
+      );
+      expect(await dm.addEntry(ProfileEntry(id: 0, name: 'D')), 2);
+    });
+
+    test('updateEntry: откат замены', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_update.json');
+      await dm.addEntry(ProfileEntry(id: 0, name: 'A'));
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_update.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_update.json',
+        () => dm.updateEntry(1, ProfileEntry(id: 1, name: 'B')),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_update.json').readAsString(),
+        beforeDisk,
+      );
+    });
+
+    test('deleteEntry: откат удаления', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_delete.json');
+      await dm.addAll([
+        ProfileEntry(id: 0, name: 'A'),
+        ProfileEntry(id: 0, name: 'B'),
+      ]);
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_delete.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_delete.json',
+        () => dm.deleteEntry(1),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_delete.json').readAsString(),
+        beforeDisk,
+      );
+    });
+
+    test('addAll: откат batch и _nextId', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_addall.json');
+      await dm.addEntry(ProfileEntry(id: 0, name: 'A'));
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_addall.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_addall.json',
+        () => dm.addAll([
+          ProfileEntry(id: 0, name: 'B'),
+          ProfileEntry(id: 0, name: 'C'),
+        ]),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_addall.json').readAsString(),
+        beforeDisk,
+      );
+      expect(await dm.addEntry(ProfileEntry(id: 0, name: 'D')), 2);
+    });
+
+    test('updateAll: откат всех замен', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_updateall.json');
+      await dm.addAll([
+        ProfileEntry(id: 0, name: 'A'),
+        ProfileEntry(id: 0, name: 'B'),
+      ]);
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_updateall.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_updateall.json',
+        () => dm.updateAll({
+          1: ProfileEntry(id: 1, name: 'A2'),
+          2: ProfileEntry(id: 2, name: 'B2'),
+        }),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_updateall.json').readAsString(),
+        beforeDisk,
+      );
+    });
+
+    test('deleteAll: откат batch', () async {
+      final dm = await makeProfileDM(fileName: 'rollback_deleteall.json');
+      await dm.addAll([
+        ProfileEntry(id: 0, name: 'A'),
+        ProfileEntry(id: 0, name: 'B'),
+        ProfileEntry(id: 0, name: 'C'),
+      ]);
+      final beforeMaps = dm.getAllEntries().map((e) => e.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/rollback_deleteall.json')
+          .readAsString();
+
+      await expectSaveFails(
+        'rollback_deleteall.json',
+        () => dm.deleteAll([1, 3]),
+      );
+
+      expect(dm.getAllEntries().map((e) => e.toMap()).toList(), beforeMaps);
+      expect(
+        await File('${tempDir.path}/rollback_deleteall.json').readAsString(),
+        beforeDisk,
+      );
+    });
+  });
+
   // ========== quarantine ==========
 
   group('quarantine', () {

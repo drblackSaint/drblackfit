@@ -785,12 +785,29 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     if (!_isAppState) _hasPendingRecovery = false;
   }
 
+  /// Сохраняет `_entries`; при ошибке `_saveData` откатывает память к
+  /// состоянию до мутации. Диск при ошибке не менялся (`_saveData` пишет
+  /// через tmp+rename), поэтому память снова совпадает с диском.
+  Future<void> _saveOrRollback(List<T> entriesBefore, int nextIdBefore) async {
+    try {
+      await _saveData();
+    } catch (_) {
+      _entries
+        ..clear()
+        ..addAll(entriesBefore);
+      _nextId = nextIdBefore;
+      rethrow;
+    }
+  }
+
   @override
   Future<int> addEntry(T entry) async {
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
     final newId = _nextId++;
     final newEntry = _cloneWithId(entry, newId);
     _entries.add(newEntry);
-    await _saveData();
+    await _saveOrRollback(entriesBefore, nextIdBefore);
     return newId;
   }
 
@@ -801,6 +818,8 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// не успеет создать запись, которая займёт тот же id.
   @override
   Future<void> insertEntry(T entry) async {
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
     _entries.add(entry);
     // Undo восстанавливает запись с её прежним id — если он выше
     // текущего счётчика, сдвигаем, чтобы следующий addEntry не выдал
@@ -808,7 +827,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     if (entry.id >= _nextId) {
       _nextId = entry.id + 1;
     }
-    await _saveData();
+    await _saveOrRollback(entriesBefore, nextIdBefore);
   }
 
   /// Вставляет записи с сохранением `id`. См. Javadoc в
@@ -850,6 +869,9 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
       }
     }
 
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
+
     if (withId.isNotEmpty) {
       final maxId = withId.map((e) => e.id).reduce((a, b) => a > b ? a : b);
       if (maxId >= _nextId) _nextId = maxId + 1;
@@ -860,36 +882,53 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     }
 
     _entries.addAll(typedEntries);
-    await _saveData();
+    try {
+      await _saveOrRollback(entriesBefore, nextIdBefore);
+    } catch (_) {
+      // `insertAll` мутирует входные объекты с id == 0; при откате
+      // возвращаем им 0, чтобы повторный вызов не принял их за записи с id.
+      for (final e in withoutId) {
+        e.id = 0;
+      }
+      rethrow;
+    }
   }
 
   @override
   Future<void> updateEntry(int id, T updatedEntry) async {
     final index = _entries.indexWhere((e) => e.id == id);
     if (index != -1) {
+      final entriesBefore = List<T>.of(_entries);
+      final nextIdBefore = _nextId;
       final correctedEntry = _cloneWithId(updatedEntry, id);
       _entries[index] = correctedEntry;
-      await _saveData();
+      await _saveOrRollback(entriesBefore, nextIdBefore);
     }
   }
 
   @override
   Future<void> deleteEntry(int id) async {
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
     final before = _entries.length;
     _entries.removeWhere((e) => e.id == id);
-    if (_entries.length != before) await _saveData();
+    if (_entries.length != before) {
+      await _saveOrRollback(entriesBefore, nextIdBefore);
+    }
   }
 
   @override
   Future<List<int>> addAll(List<T> entries) async {
     if (entries.isEmpty) return const [];
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
     final ids = <int>[];
     for (final entry in entries) {
       _entries.add(_cloneWithId(entry, _nextId));
       ids.add(_nextId);
       _nextId++;
     }
-    await _saveData();
+    await _saveOrRollback(entriesBefore, nextIdBefore);
     return ids;
   }
 
@@ -899,6 +938,8 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     final typedEntries = <int, T>{
       for (final e in entries.entries) e.key: e.value as T,
     };
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
     bool changed = false;
     for (final e in typedEntries.entries) {
       final index = _entries.indexWhere((x) => x.id == e.key);
@@ -907,16 +948,20 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
         changed = true;
       }
     }
-    if (changed) await _saveData();
+    if (changed) await _saveOrRollback(entriesBefore, nextIdBefore);
   }
 
   @override
   Future<void> deleteAll(List<int> ids) async {
     if (ids.isEmpty) return;
     final idSet = ids.toSet();
+    final entriesBefore = List<T>.of(_entries);
+    final nextIdBefore = _nextId;
     final before = _entries.length;
     _entries.removeWhere((e) => idSet.contains(e.id));
-    if (_entries.length != before) await _saveData();
+    if (_entries.length != before) {
+      await _saveOrRollback(entriesBefore, nextIdBefore);
+    }
   }
 
   T _cloneWithId(T entry, int newId) {

@@ -2977,6 +2977,48 @@ void main() {
       expect(listenerCalls, 0);
       store.removeListener(listener);
     });
+
+    test('ошибка _saveData — память, кэш, версия и диск не меняются',
+        () async {
+      final store = await bootstrap();
+      await store.addWorkoutsBatch([
+        WorkoutEntry(
+          id: 0, date: '2026-09-19',
+          exerciseId: store.exercises[0].id,
+          sets: 3, reps: 10, weight: 50.0,
+        ),
+        WorkoutEntry(
+          id: 0, date: '2026-09-19',
+          exerciseId: store.exercises[1].id,
+          sets: 3, reps: 10, weight: 50.0,
+        ),
+      ]);
+      final before = store.workouts.map((w) => w.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/workouts.json')
+          .readAsString();
+      final versionBefore = store.workoutsVersion;
+      final blocker = Directory('${tempDir.path}/workouts.json.tmp');
+      await blocker.create();
+      try {
+        await expectLater(
+          store.bulkDeleteWorkouts(store.workouts.map((w) => w.id).toList()),
+          throwsA(isA<RepositoryIoException>()),
+        );
+      } finally {
+        await blocker.delete(recursive: true);
+      }
+
+      expect(store.workouts.map((w) => w.toMap()).toList(), before);
+      expect(store.workoutsVersion, versionBefore);
+      expect(
+        await File('${tempDir.path}/workouts.json').readAsString(),
+        beforeDisk,
+      );
+
+      // После снятия блокировки store сохраняет работоспособность.
+      await store.deleteWorkout(store.workouts.first.id);
+      expect(store.workouts.length, 1);
+    });
   });
 
   group('bulkDeleteMeasurements', () {
@@ -4379,6 +4421,186 @@ void main() {
       expect(sept19, [1, 2]);
       expect(sept20, [1]);
     });
+
+    test('ошибка _saveData — batch не попадает в кэш и на диск', () async {
+      final store = await bootstrap();
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[0].id,
+        sets: 3, reps: 10, weight: 50.0, order: 1,
+      ));
+      final before = store.workouts.map((w) => w.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/workouts.json')
+          .readAsString();
+      final versionBefore = store.workoutsVersion;
+      final blocker = Directory('${tempDir.path}/workouts.json.tmp');
+      await blocker.create();
+      try {
+        await expectLater(
+          store.addWorkoutsBatch([
+            WorkoutEntry(
+              id: 0, date: '2026-09-19',
+              exerciseId: store.exercises[1].id,
+              sets: 3, reps: 10, weight: 60.0,
+            ),
+            WorkoutEntry(
+              id: 0, date: '2026-09-19',
+              exerciseId: store.exercises[2].id,
+              sets: 3, reps: 10, weight: 70.0, order: 1,
+            ),
+          ]),
+          throwsA(isA<RepositoryIoException>()),
+        );
+      } finally {
+        await blocker.delete(recursive: true);
+      }
+
+      expect(store.workouts.map((w) => w.toMap()).toList(), before);
+      expect(store.workoutsVersion, versionBefore);
+      expect(
+        await File('${tempDir.path}/workouts.json').readAsString(),
+        beforeDisk,
+      );
+
+      await store.addWorkoutsBatch([
+        WorkoutEntry(
+          id: 0, date: '2026-09-19',
+          exerciseId: store.exercises[1].id,
+          sets: 3, reps: 10, weight: 80.0,
+        ),
+      ]);
+      expect(store.workouts.last.order, 2);
+    });
+  });
+
+  group('order: защита от коллизий', () {
+    test('addWorkout: занятый явный order получает max+1', () async {
+      final store = await bootstrap();
+      final first = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[0].id,
+        sets: 3, reps: 10, weight: 50.0, order: 1,
+      ));
+      final second = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[1].id,
+        sets: 3, reps: 10, weight: 60.0, order: 1,
+      ));
+
+      expect(store.workouts.firstWhere((w) => w.id == first).order, 1);
+      expect(store.workouts.firstWhere((w) => w.id == second).order, 2);
+    });
+
+    test('addWorkoutsBatch: коллизии с БД и внутри batch обходятся', () async {
+      final store = await bootstrap();
+      final ex = store.exercises;
+      await store.addWorkoutsBatch([
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[0].id,
+          sets: 3, reps: 10, weight: 50.0, order: 1,
+        ),
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[1].id,
+          sets: 3, reps: 10, weight: 60.0, order: 2,
+        ),
+      ]);
+      await store.addWorkoutsBatch([
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[0].id,
+          sets: 3, reps: 10, weight: 61.0, order: 1,
+        ),
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[1].id,
+          sets: 3, reps: 10, weight: 62.0, order: 2,
+        ),
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[2].id,
+          sets: 3, reps: 10, weight: 63.0, order: 5,
+        ),
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[0].id,
+          sets: 3, reps: 10, weight: 64.0,
+        ),
+        WorkoutEntry(
+          id: 0, date: '2026-09-19', exerciseId: ex[1].id,
+          sets: 3, reps: 10, weight: 65.0, order: 5,
+        ),
+      ]);
+
+      final byWeight = {
+        for (final w in store.workouts) w.weight: w.order,
+      };
+      expect(byWeight, {
+        50.0: 1,
+        60.0: 2,
+        61.0: 3,
+        62.0: 4,
+        63.0: 5,
+        64.0: 6,
+        65.0: 7,
+      });
+      final orders = store.workouts.map((w) => w.order).toList()..sort();
+      expect(orders, [1, 2, 3, 4, 5, 6, 7]);
+    });
+
+    test('restoreWorkout: занятый order получает следующий свободный',
+        () async {
+      final store = await bootstrap();
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[0].id,
+        sets: 3, reps: 10, weight: 50.0, order: 1,
+      ));
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[1].id,
+        sets: 3, reps: 10, weight: 60.0, order: 2, completedSets: 2,
+      ));
+      final deleted = store.workouts.firstWhere((w) => w.order == 2);
+      await store.deleteWorkout(deleted.id);
+
+      // За время окна Undo слот order=2 успели занять новой записью.
+      final newcomerId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[2].id,
+        sets: 3, reps: 10, weight: 70.0,
+      ));
+
+      await store.restoreWorkout(deleted);
+
+      final restored = store.workouts.firstWhere((w) => w.id == deleted.id);
+      expect(restored.order, 3);
+      expect(restored.weight, 60.0);
+      expect(restored.completedSets, 2);
+      expect(
+        store.workouts.firstWhere((w) => w.id == newcomerId).order,
+        2,
+      );
+      final orders = store.workouts.map((w) => w.order).toList()..sort();
+      expect(orders, [1, 2, 3]);
+    });
+
+    test('restoreWorkout: свободный order сохраняется', () async {
+      final store = await bootstrap();
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[0].id,
+        sets: 3, reps: 10, weight: 50.0, order: 1,
+      ));
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[1].id,
+        sets: 3, reps: 10, weight: 60.0, order: 2,
+      ));
+      final deleted = store.workouts.firstWhere((w) => w.order == 1);
+      await store.deleteWorkout(deleted.id);
+
+      await store.restoreWorkout(deleted);
+
+      final restored = store.workouts.firstWhere((w) => w.id == deleted.id);
+      expect(restored.order, 1);
+      expect(store.workouts.map((w) => w.order).toList()..sort(), [1, 2]);
+    });
   });
 
   group('updateWorkoutsBatch', () {
@@ -4428,6 +4650,44 @@ void main() {
       expect(store.workoutsVersion, versionBefore + 1);
       expect(store.workouts.every((w) => w.sets == 5), isTrue);
       expect(store.workouts.every((w) => w.weight == 80.0), isTrue);
+    });
+
+    test('ошибка _saveData — обновления не попадают в кэш и на диск',
+        () async {
+      final store = await bootstrap();
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19',
+        exerciseId: store.exercises[0].id,
+        sets: 3, reps: 10, weight: 50.0, order: 1,
+      ));
+      final original = store.workouts.single;
+      final before = store.workouts.map((w) => w.toMap()).toList();
+      final beforeDisk = await File('${tempDir.path}/workouts.json')
+          .readAsString();
+      final versionBefore = store.workoutsVersion;
+      final blocker = Directory('${tempDir.path}/workouts.json.tmp');
+      await blocker.create();
+      try {
+        await expectLater(
+          store.updateWorkoutsBatch({
+            original.id: WorkoutEntry(
+              id: original.id, date: original.date,
+              exerciseId: original.exerciseId,
+              sets: 5, reps: 5, weight: 80.0, order: original.order,
+            ),
+          }),
+          throwsA(isA<RepositoryIoException>()),
+        );
+      } finally {
+        await blocker.delete(recursive: true);
+      }
+
+      expect(store.workouts.map((w) => w.toMap()).toList(), before);
+      expect(store.workoutsVersion, versionBefore);
+      expect(
+        await File('${tempDir.path}/workouts.json').readAsString(),
+        beforeDisk,
+      );
     });
   });
 
