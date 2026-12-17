@@ -248,7 +248,11 @@ class WorkoutEntryDialogState extends State<WorkoutEntryDialog> {
       (d) => d.id == _selectedDayId,
       orElse: () => TrainingDayEntry(id: 0, name: '', exercises: []),
     );
-    _exercisesFromDay = List.from(day.exercises);
+    // Канонический порядок упражнений дня — по `position` (как в
+    // `TrainingDayTable` и диалоге дня); массив после импорта может быть
+    // не отсортирован. Иначе порядок записей в журнале разойдётся с днём.
+    _exercisesFromDay = List<PlannedExercise>.from(day.exercises)
+      ..sort((a, b) => a.position.compareTo(b.position));
   }
 
   void _resetNumericErrors() {

@@ -1612,35 +1612,35 @@ class AppDataStore extends ChangeNotifier {
   /// Массовый ввод: все копии строятся и пишутся одним `addWorkoutsBatch` —
   /// одна запись файла, один `notifyListeners`. Копии — `isExec = false`,
   /// прогресс подходами (`completedSets`) не копируется (см. `repeatSelectedWorkouts`).
+  /// Выбранные записи упорядочиваются по `(date, order)` — как в
+  /// `repeatSelectedWorkouts`, независимо от порядка хранения и `workoutIds`.
+  /// Целевые даты сортируются и дедуплицируются; входной список не меняется.
   Future<int> repeatSelectedWorkoutsMulti({
     required List<int> workoutIds,
     required List<DateTime> targetDates,
   }) => _mutate<int>(
     touches: [_workoutManager],
     op: () async {
-      if (targetDates.isEmpty) return 0;
+      final dates = _uniqueSortedDates(targetDates);
+      if (dates.isEmpty) return 0;
 
       final selected = _workouts
           .where(
             (w) =>
                 w.profileId == _currentProfileId && workoutIds.contains(w.id),
           )
-          .toList();
+          .toList()
+        ..sort((a, b) {
+          final byDate = a.date.compareTo(b.date);
+          if (byDate != 0) return byDate;
+          return a.order.compareTo(b.order);
+        });
       if (selected.isEmpty) return 0;
 
-      // Копируем на каждую дату: order продолжается в пределах даты.
+      // Копируем на каждую дату: order продолжается в пределах (профиль, дата).
       final entries = <WorkoutEntry>[];
-      for (final date in targetDates..sort()) {
-        final dateStr = DateFormat('yyyy-MM-dd').format(date);
-        int nextOrder = 1;
-        if (_workouts.any((w) => w.date == dateStr)) {
-          nextOrder =
-              _workouts
-                  .where((w) => w.date == dateStr)
-                  .map((w) => w.order)
-                  .reduce((a, b) => a > b ? a : b) +
-              1;
-        }
+      for (final dateStr in dates) {
+        int nextOrder = _nextWorkoutOrder(_currentProfileId, dateStr);
         for (final w in selected) {
           entries.add(
             w.copyWith(
@@ -1663,24 +1663,23 @@ class AppDataStore extends ChangeNotifier {
   /// Массовый ввод: все копии строятся и пишутся одним `addWorkoutsBatch` —
   /// одна запись файла, один `notifyListeners`. Копии — `isExec = false`,
   /// прогресс подходами (`completedSets`) не копируется (см. `repeatLastWorkout`).
+  /// Целевые даты сортируются и дедуплицируются; `order` продолжается
+  /// в пределах (текущий профиль, дата).
   Future<int> repeatLastWorkoutMulti({
     List<DateTime>? targetDates = const [],
   }) => _mutate<int>(
     touches: [_workoutManager],
     op: () async {
-      final dates = targetDates?.toList() ?? const [];
+      final dates = _uniqueSortedDates(targetDates ?? const []);
       if (dates.isEmpty) return 0;
 
       // Копируем на каждую дату: берём последнюю запись строго до неё.
       final entries = <WorkoutEntry>[];
-      for (final date in dates..sort()) {
+      for (final dateStr in dates) {
         final profileWorkouts = _workouts
             .where((w) => w.profileId == _currentProfileId)
             .toList();
         if (profileWorkouts.isEmpty) return 0;
-
-        // Копируем на каждую дату: берём последнюю запись строго до неё.
-        final dateStr = DateFormat('yyyy-MM-dd').format(date);
 
         final earlierWorkouts = profileWorkouts
             .where((w) => w.date.compareTo(dateStr) < 0)
@@ -1695,16 +1694,8 @@ class AppDataStore extends ChangeNotifier {
             earlierWorkouts.where((w) => w.date == lastDate).toList()
               ..sort((a, b) => a.order.compareTo(b.order));
 
-        // Копируем на целевую дату: order продолжается в пределах даты.
-        int nextOrder = 1;
-        if (_workouts.any((w) => w.date == dateStr)) {
-          nextOrder =
-              _workouts
-                  .where((w) => w.date == dateStr)
-                  .map((w) => w.order)
-                  .reduce((a, b) => a > b ? a : b) +
-              1;
-        }
+        // Копируем на целевую дату: order продолжается в пределах (профиль, дата).
+        int nextOrder = _nextWorkoutOrder(_currentProfileId, dateStr);
         for (final w in sourceDay) {
           entries.add(
             w.copyWith(
@@ -1786,6 +1777,17 @@ class AppDataStore extends ChangeNotifier {
       }
     }
     return maxOrder + 1;
+  }
+
+  /// Уникальные целевые даты (`yyyy-MM-dd`) по возрастанию.
+  /// Не мутирует переданный список; дубликаты одной календарной даты
+  /// схлопываются, чтобы не получить две копии с одним `order`.
+  List<String> _uniqueSortedDates(Iterable<DateTime> dates) {
+    return dates
+        .map((d) => DateFormat('yyyy-MM-dd').format(d))
+        .toSet()
+        .toList()
+      ..sort();
   }
 
   Future<void> updateWorkout(int id, WorkoutEntry entry) => _mutateVoid(

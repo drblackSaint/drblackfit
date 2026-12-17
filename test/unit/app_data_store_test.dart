@@ -1439,6 +1439,164 @@ void main() {
       expect(DataManager.saveDataCallCount, savesBefore + 1); // одна запись файла
       expect(store.workoutsVersion, versionBefore + 1);        // один notify
     });
+
+    test(
+        'порядок копий — по (date, order), а не по порядку хранения или workoutIds',
+        () async {
+      final store = await bootstrap();
+      final ex1 = store.exercises[0].id;
+      final ex2 = store.exercises[1].id;
+      final ex3 = store.exercises[2].id;
+
+      // Порядок хранения намеренно не хронологический: сначала поздний день,
+      // затем упражнения раннего дня с order=2 раньше order=1.
+      final lateId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-12', exerciseId: ex3, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+      final secondId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: ex2, sets: 3, reps: 10,
+        weight: 50.0, order: 2,
+      ));
+      final firstId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: ex1, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+
+      final added = await store.repeatSelectedWorkoutsMulti(
+        workoutIds: [lateId, secondId, firstId],
+        targetDates: [DateTime(2026, 9, 15)],
+      );
+
+      expect(added, 3);
+      final copies = store.workouts
+          .where((w) => w.date == '2026-09-15')
+          .toList()
+        ..sort((a, b) => a.order.compareTo(b.order));
+      expect(copies.map((w) => w.order).toList(), [1, 2, 3]);
+      expect(copies.map((w) => w.exerciseId).toList(), [ex1, ex2, ex3]);
+    });
+
+    test(
+        'занятая дата: копии после существующих и в порядке (date, order) выбранных',
+        () async {
+      final store = await bootstrap();
+      final ex1 = store.exercises[0].id;
+      final ex2 = store.exercises[1].id;
+      final ex3 = store.exercises[2].id;
+      final existingEx = store.exercises[3].id;
+
+      final existingId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19', exerciseId: existingEx, sets: 5, reps: 5,
+        weight: 70.0, order: 1,
+      ));
+      // Сначала поздняя дата, затем ранняя; внутри ранней order=2 раньше order=1.
+      final lateId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-12', exerciseId: ex3, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+      final secondId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: ex2, sets: 3, reps: 10,
+        weight: 50.0, order: 2,
+      ));
+      final firstId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: ex1, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+
+      final added = await store.repeatSelectedWorkoutsMulti(
+        workoutIds: [lateId, secondId, firstId],
+        targetDates: [DateTime(2026, 9, 19)],
+      );
+
+      expect(added, 3);
+      final onTarget = store.workouts
+          .where((w) => w.date == '2026-09-19')
+          .toList()
+        ..sort((a, b) => a.order.compareTo(b.order));
+      expect(onTarget.map((w) => w.order).toList(), [1, 2, 3, 4]);
+      expect(
+        onTarget.map((w) => w.exerciseId).toList(),
+        [existingEx, ex1, ex2, ex3],
+      );
+      expect(onTarget[0].id, existingId, reason: 'исходная запись не меняется');
+    });
+
+    test('order копий считается только по своему профилю', () async {
+      final store = await bootstrap();
+      final exerciseId = store.exercises.first.id;
+      final ownSourceId = await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: exerciseId, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+
+      final secondProfileId =
+          await store.addProfile(ProfileEntry(id: 0, name: 'Второй'));
+      await store.switchProfile(secondProfileId);
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19', exerciseId: exerciseId, sets: 5, reps: 5,
+        weight: 70.0, order: 7,
+      ));
+      await store.switchProfile(store.profiles.first.id);
+
+      final added = await store.repeatSelectedWorkoutsMulti(
+        workoutIds: [ownSourceId],
+        targetDates: [DateTime(2026, 9, 19)],
+      );
+
+      expect(added, 1);
+      final ownCopy =
+          store.workouts.where((w) => w.date == '2026-09-19').single;
+      expect(ownCopy.order, 1,
+          reason: 'order чужого профиля не сдвигает нумерацию');
+      expect(ownCopy.exerciseId, exerciseId);
+      final foreign = store.allWorkouts
+          .where((w) => w.profileId == secondProfileId && w.date == '2026-09-19')
+          .single;
+      expect(foreign.order, 7, reason: 'запись другого профиля не тронута');
+    });
+
+    test(
+        'targetDates не мутируется, дубликаты дат дают один комплект копий',
+        () async {
+      final store = await bootstrap();
+      final ex1 = store.exercises[0].id;
+      final ex2 = store.exercises[1].id;
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: ex1, sets: 3, reps: 10,
+        weight: 50.0, order: 2,
+      ));
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: ex2, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+      final ids = store.workouts.map((w) => w.id).toList();
+      final dates = [
+        DateTime(2026, 9, 18),
+        DateTime(2026, 9, 15),
+        DateTime(2026, 9, 15),
+      ];
+
+      final added = await store.repeatSelectedWorkoutsMulti(
+        workoutIds: ids,
+        targetDates: dates,
+      );
+
+      expect(
+        dates,
+        [DateTime(2026, 9, 18), DateTime(2026, 9, 15), DateTime(2026, 9, 15)],
+        reason: 'входной список дат не должен сортироваться на месте',
+      );
+      expect(added, 4, reason: '2 упражнения × 2 уникальные даты');
+      for (final date in ['2026-09-15', '2026-09-18']) {
+        final copies = store.workouts
+            .where((w) => w.date == date)
+            .toList()
+          ..sort((a, b) => a.order.compareTo(b.order));
+        expect(copies.map((w) => w.order).toList(), [1, 2]);
+        expect(copies.map((w) => w.exerciseId).toList(), [ex2, ex1]);
+      }
+    });
   });
 
   group('repeatLastWorkoutMulti', () {
@@ -1595,6 +1753,58 @@ void main() {
       expect(added, 2);
       expect(DataManager.saveDataCallCount, savesBefore + 1); // одна запись файла
       expect(store.workoutsVersion, versionBefore + 1);        // один notify
+    });
+
+    test('order копий считается только по своему профилю', () async {
+      final store = await bootstrap();
+      final exerciseId = store.exercises.first.id;
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: exerciseId, sets: 3, reps: 10,
+        weight: 50.0, order: 1,
+      ));
+
+      final secondProfileId =
+          await store.addProfile(ProfileEntry(id: 0, name: 'Второй'));
+      await store.switchProfile(secondProfileId);
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-19', exerciseId: exerciseId, sets: 5, reps: 5,
+        weight: 70.0, order: 7,
+      ));
+      await store.switchProfile(store.profiles.first.id);
+
+      final added = await store.repeatLastWorkoutMulti(
+        targetDates: [DateTime(2026, 9, 19)],
+      );
+
+      expect(added, 1);
+      final ownCopy =
+          store.workouts.where((w) => w.date == '2026-09-19').single;
+      expect(ownCopy.order, 1,
+          reason: 'order чужого профиля не сдвигает нумерацию');
+      final foreign = store.allWorkouts
+          .where((w) => w.profileId == secondProfileId && w.date == '2026-09-19')
+          .single;
+      expect(foreign.order, 7, reason: 'запись другого профиля не тронута');
+    });
+
+    test('повторяющаяся целевая дата не создаёт дублей с одинаковым order',
+        () async {
+      final store = await bootstrap();
+      await store.addWorkout(WorkoutEntry(
+        id: 0, date: '2026-09-10', exerciseId: store.exercises.first.id,
+        sets: 3, reps: 10, weight: 50.0, order: 1,
+      ));
+
+      final added = await store.repeatLastWorkoutMulti(targetDates: [
+        DateTime(2026, 9, 15),
+        DateTime(2026, 9, 15),
+      ]);
+
+      expect(added, 1);
+      final copies =
+          store.workouts.where((w) => w.date == '2026-09-15').toList();
+      expect(copies, hasLength(1));
+      expect(copies.single.order, 1);
     });
   });
 

@@ -2191,7 +2191,12 @@ class _RepeatDateDialogState extends State<_RepeatDateDialog> {
       initialDate: _dates.first,
     );
     if (newDate != null && mounted) {
-      setState(() => _dates = [newDate, ..._dates.skip(1)]..sort());
+      setState(() {
+        _dates = [
+          newDate,
+          ..._dates.skip(1).where((d) => _fmt(d) != _fmt(newDate)),
+        ]..sort();
+      });
     }
   }
 
@@ -2201,6 +2206,7 @@ class _RepeatDateDialogState extends State<_RepeatDateDialog> {
       initialDate: _dates.last,
     );
     if (picked == null || !mounted) return;
+    if (_dates.any((d) => _fmt(d) == _fmt(picked))) return;
     setState(() => _dates = [..._dates, picked]..sort());
   }
 

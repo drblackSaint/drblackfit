@@ -511,6 +511,47 @@ void main() {
     expect(result.comment, '');
   });
 
+  testWidgets(
+      'from day: упражнения упорядочены по position, а не по порядку в массиве',
+      (tester) async {
+    final firstEx = store.exercises[0].id;
+    final secondEx = store.exercises[1].id;
+    // Как после импорта: строки файла легли в массив не по position.
+    await store.addTrainingDay(TrainingDayEntry(
+      id: 0,
+      name: 'Импортированный день',
+      exercises: [
+        PlannedExercise(
+          id: 0,
+          exerciseId: secondEx,
+          sets: 4,
+          reps: 8,
+          weight: 60.0,
+          position: 2,
+        ),
+        PlannedExercise(
+          id: 0,
+          exerciseId: firstEx,
+          sets: 3,
+          reps: 10,
+          weight: 50.0,
+          position: 1,
+        ),
+      ],
+    ));
+
+    final future = await openDialog(tester);
+    await selectDay(tester, store.trainingDays.single.id);
+    await tester.tap(find.text('Добавить'));
+    await tester.pumpAndSettle();
+
+    final result = await future;
+    expect(
+      result!.exercisesFromDay!.map((e) => e.exerciseId).toList(),
+      [firstEx, secondEx],
+    );
+  });
+
   // ============ 10. From day: пустой день → saveError ============
 
   testWidgets('from day: пустой день → «В выбранном дне нет упражнений»',

@@ -607,6 +607,55 @@ void main() {
           reason: 'from-day должен делать один notify на весь batch');
     });
 
+    testWidgets('from-day: порядок записей следует position упражнений дня',
+        (tester) async {
+      final firstEx = store.exercises[0].id;
+      final secondEx = store.exercises[1].id;
+      // Как после импорта: массив упражнений не отсортирован по position.
+      await store.addTrainingDay(TrainingDayEntry(
+        id: 0,
+        name: 'ImportedDay',
+        exercises: [
+          PlannedExercise(
+            id: 0,
+            exerciseId: secondEx,
+            sets: 4,
+            reps: 8,
+            weight: 60.0,
+            position: 2,
+          ),
+          PlannedExercise(
+            id: 0,
+            exerciseId: firstEx,
+            sets: 3,
+            reps: 10,
+            weight: 50.0,
+            position: 1,
+          ),
+        ],
+      ));
+
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Добавить').first);
+      await tester.pumpAndSettle();
+
+      final dayDropdown = tester.widget<DropdownButtonFormField<int?>>(
+        find.byType(DropdownButtonFormField<int?>),
+      );
+      dayDropdown.onChanged!(store.trainingDays.single.id);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Добавить').last);
+      await tester.pumpAndSettle();
+
+      final created = List<WorkoutEntry>.from(store.workouts)
+        ..sort((a, b) => a.order.compareTo(b.order));
+      expect(created.map((w) => w.order).toList(), [1, 2]);
+      expect(created.map((w) => w.exerciseId).toList(), [firstEx, secondEx]);
+    });
+
     testWidgets('перенос даты для 3 выделенных — один notify',
         (tester) async {
       final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
@@ -1114,6 +1163,49 @@ void main() {
         find.widgetWithText(OutlinedButton, today()),
         findsOneWidget,
       );
+    });
+
+    testWidgets('«Ещё дата»: уже выбранная дата второй раз не добавляется',
+        (tester) async {
+      await seed(date: yesterday());
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+
+      await tapRepeat(tester);
+      await tester.tap(find.text('Ещё дата'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DatePickerDialog), findsOneWidget);
+
+      // В пикере уже выбрана сегодняшняя дата — подтверждаем её же.
+      final dayCell = find.descendant(
+        of: find.byType(DatePickerDialog),
+        matching: find.text('${DateTime.now().day}'),
+      );
+      expect(dayCell, findsOneWidget);
+      await tester.tap(dayCell);
+      await tester.pumpAndSettle();
+
+      Finder okFinder = find.widgetWithText(TextButton, 'OK');
+      if (okFinder.evaluate().isEmpty) {
+        okFinder = find.widgetWithText(TextButton, 'ОК');
+      }
+      if (okFinder.evaluate().isEmpty) {
+        okFinder = find
+            .descendant(
+              of: find.byType(DatePickerDialog),
+              matching: find.byType(TextButton),
+            )
+            .last;
+      }
+      await tester.tap(okFinder);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DatePickerDialog), findsNothing);
+      expect(
+        find.byKey(ValueKey('repeatDateDialog_chip|${today()}')),
+        findsNothing,
+      );
+      expect(find.text('Повторить тренировку?'), findsOneWidget);
     });
 
         testWidgets(
