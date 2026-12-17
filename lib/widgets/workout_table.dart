@@ -57,8 +57,8 @@ class WorkoutTable extends StatefulWidget {
   /// запись подсвечена и прокручена в видимую область.
   final int? initialWorkoutEntryId;
 
-  /// Тестовый шов выбора даты для диалога добавления; `null` — обычный
-  /// `showDatePicker`.
+  /// Тестовый шов выбора даты для диалогов добавления и повтора; `null` —
+  /// обычный `showDatePicker`.
   final PickDate? pickDate;
 
   const WorkoutTable({super.key, this.initialWorkoutEntryId, this.pickDate});
