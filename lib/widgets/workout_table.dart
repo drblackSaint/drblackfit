@@ -780,7 +780,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
     if (stats.done == stats.total) {
       spans.add(
         TextSpan(
-          text: '✅ Выполнено',
+          text: '✅ Выполнено ${stats.done} из ${stats.total}',
           style: TextStyle(
             color: colors.successText,
             fontSize: typo.daySubtitle,
@@ -790,7 +790,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
     } else if (stats.done == 0) {
       spans.add(
         TextSpan(
-          text: '❌ Не выполнено',
+          text: '${stats.total} ${pluralRu(stats.total, 'упражнение', 'упражнения', 'упражнений')}',
           style: TextStyle(
             color: colorScheme.onSurface.withAlpha(160),
             fontSize: typo.daySubtitle,

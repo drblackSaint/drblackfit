@@ -2641,6 +2641,46 @@ void main() {
       );
     });
 
+    testWidgets('без выполненных показывает количество упражнений',
+        (tester) async {
+      await seedSame(date: today(), count: 1);
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+
+      String daySummary() => tester
+          .widget<Text>(
+            find.byKey(ValueKey('workoutDaySummary|${today()}')),
+          )
+          .textSpan!
+          .toPlainText();
+
+      expect(daySummary(), startsWith('1 упражнение'));
+      expect(daySummary(), isNot(contains('Не выполнено')));
+
+      await seedSame(date: today(), count: 1);
+      await tester.pumpAndSettle();
+      expect(daySummary(), startsWith('2 упражнения'));
+
+      await seedSame(date: today(), count: 3);
+      await tester.pumpAndSettle();
+      expect(daySummary(), startsWith('5 упражнений'));
+    });
+
+    testWidgets('все выполнены — статус и количество в сводке дня',
+        (tester) async {
+      await seedSame(date: today(), count: 3, isExec: true);
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+
+      final daySummary = tester.widget<Text>(
+        find.byKey(ValueKey('workoutDaySummary|${today()}')),
+      );
+      expect(
+        daySummary.textSpan!.toPlainText(),
+        startsWith('✅ Выполнено 3 из 3'),
+      );
+    });
+
     testWidgets('после «Добавить» группа целевой даты раскрыта',
         (tester) async {
       await seedSame(date: today(), count: 1);
