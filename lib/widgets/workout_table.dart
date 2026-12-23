@@ -73,6 +73,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
   List<WorkoutEntry> _entries = [];
   List<String> _exerciseNames = [];
   Map<int, String> _exerciseIdToName = {};
+  Map<int, String> _exerciseIdToCategoryName = {};
   Map<int, bool> _exerciseIsCardio = {};
   final Set<int> _selectedIds = {};
   final ScrollController _scrollController = ScrollController();
@@ -338,6 +339,10 @@ class _WorkoutTableState extends State<WorkoutTable> {
 
     final exercises = _store.exercises;
     _exerciseIdToName = {for (var e in exercises) e.id: e.name};
+    final categoryNames = {for (final c in _store.categories) c.id: c.name};
+    _exerciseIdToCategoryName = {
+      for (final e in exercises) e.id: categoryNames[e.categoryId] ?? '',
+    };
     _exerciseNames = exercises.map((e) => e.name).toList();
 
     _exerciseIsCardio = _store.exerciseIsCardioMap;
@@ -1470,10 +1475,16 @@ class _WorkoutTableState extends State<WorkoutTable> {
     final isSelected = _selectedIds.contains(workout.id);
     final exerciseName = _exerciseIdToName[workout.exerciseId] ?? '?';
     final displayName = isCardio ? '$exerciseName (кардио)' : exerciseName;
+    final categoryName = _exerciseIdToCategoryName[workout.exerciseId] ?? '';
 
     // Объявлено в начале: используется в spans (diff, статус) и в cardColor.
     final typo = AppTypography.of(context);
     final colors = AppColors.of(context);
+    final titleStyle = TextStyle(
+      fontSize: typo.entryTitle,
+      // `isExtra` даёт bold — сохраняем его при подмене размера.
+      fontWeight: workout.isExtra ? FontWeight.bold : null,
+    );
 
     final spans = <TextSpan>[];
     spans.add(TextSpan(text: '${workout.date}  |  '));
@@ -1635,13 +1646,12 @@ class _WorkoutTableState extends State<WorkoutTable> {
                     color: Color.fromARGB(255, 7, 255, 160),
                   )
                 : null,
-            title: Text(
-              displayName,
-              style: TextStyle(
-                fontSize: typo.entryTitle,
-                // `isExtra` даёт bold — сохраняем его при подмене размера.
-                fontWeight: workout.isExtra ? FontWeight.bold : null,
-              ),
+            title: Wrap(
+              children: [
+                Text(displayName, style: titleStyle),
+                if (categoryName.isNotEmpty)
+                  Text(' — $categoryName', style: titleStyle),
+              ],
             ),
             subtitle: RichText(
               // `RichText` по умолчанию `TextScaler.noScaling`: без явной
