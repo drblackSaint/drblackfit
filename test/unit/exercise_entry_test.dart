@@ -102,7 +102,12 @@ void main() {
       expect(defaultExerciseNames.length, equals(32));
       expect(defaultExerciseNames.contains('Пулловер лежа на скамье (гантель)'), isTrue);
       expect(defaultExerciseNames.contains('Жим штанги лёжа'), isTrue);
-      expect(defaultExerciseNames.contains('Присед (горизонтальная платформа)'), isTrue);
+      expect(
+        defaultExerciseNames
+            .contains('Жим ногами (горизонтальная платформа, блок)'),
+        isTrue,
+      );
+      expect(defaultExerciseNames.contains('Жим ногами вверх (рычаг)'), isTrue);
       expect(defaultExerciseNames.contains('Бабочка обратная (блок)'), isTrue);
       expect(defaultExerciseNames.contains('Пресс лёжа на скамье'), isTrue);
       expect(defaultExerciseNames.contains('Ходьба, дорожка'), isTrue);

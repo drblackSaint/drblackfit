@@ -112,7 +112,9 @@ void main() {
     ));
 
     final squat = store.exercises
-        .firstWhere((e) => e.name == 'Присед (горизонтальная платформа)');
+        .firstWhere(
+          (e) => e.name == 'Жим ногами (горизонтальная платформа, блок)',
+        );
     await store.addTrainingDay(TrainingDayEntry(
       id: 0,
       name: 'Тест-день',
