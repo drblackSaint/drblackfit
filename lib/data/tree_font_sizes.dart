@@ -63,6 +63,9 @@ class TreeFontSizes {
   /// 🏆 рекорда в карточке: `entryDetails + 2`.
   int get entryEmphasis => _clampDerived(entryDetails + 2);
 
+  /// Название упражнения внутри тренировочного дня: `entryTitle − 2`.
+  int get trainingDayExerciseTitle => _clampDerived(entryTitle - 2);
+
   static int _clampDerived(int v) => v.clamp(_minDerived, _maxDerived);
   static int _clampUser(int v) => v.clamp(minSize, maxSize);
 

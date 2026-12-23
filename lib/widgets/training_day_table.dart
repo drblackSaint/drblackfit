@@ -458,7 +458,8 @@ class _TrainingDayTableState extends State<TrainingDayTable> {
                                                 title: Text(
                                                   isCardio ? '$exerciseName (кардио)' : exerciseName,
                                                   style: TextStyle(
-                                                    fontSize: typo.entryTitle,
+                                                    fontSize: typo
+                                                        .trainingDayExerciseTitle,
                                                   ),
                                                 ),
                                                 subtitle: Text(

@@ -775,7 +775,10 @@ class _WorkoutTableState extends State<WorkoutTable> {
   }
 
   /// Компактная подпись под датой: статус выполнения и тоннаж.
-  Widget _buildDaySubtitle(List<WorkoutEntry> workouts) {
+  Widget _buildDaySubtitle(
+    List<WorkoutEntry> workouts, {
+    bool isCollapsed = false,
+  }) {
     final stats = _dayStats(workouts);
     final spans = <TextSpan>[];
 
@@ -799,9 +802,11 @@ class _WorkoutTableState extends State<WorkoutTable> {
         ),
       );
     } else if (stats.done == 0) {
+      final countLabel =
+          '${stats.total} ${pluralRu(stats.total, 'упражнение', 'упражнения', 'упражнений')}';
       spans.add(
         TextSpan(
-          text: '${stats.total} ${pluralRu(stats.total, 'упражнение', 'упражнения', 'упражнений')}',
+          text: isCollapsed ? '❌ $countLabel' : countLabel,
           style: TextStyle(
             color: colorScheme.onSurface.withAlpha(160),
             fontSize: typo.daySubtitle,
@@ -2049,6 +2054,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
                                               ),
                                               subtitle: _buildDaySubtitle(
                                                 dayGroup.items,
+                                                isCollapsed: !isDayExpanded,
                                               ),
                                               onTap: () {
                                                 setState(() {

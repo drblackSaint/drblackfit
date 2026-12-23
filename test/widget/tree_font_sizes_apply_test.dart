@@ -401,8 +401,8 @@ void main() {
       );
       expect(
         fontSizeOf(tester, find.text('Жим штанги лёжа')),
-        26,
-        reason: 'упражнение в дне (entryTitle)',
+        24,
+        reason: 'упражнение в дне (entryTitle − 2)',
       );
       expect(
         fontSizeOf(tester, find.textContaining('вес: 50.0')),
@@ -509,7 +509,7 @@ void main() {
       );
     });
 
-    testWidgets('дни: название дня 14 (было 16), остальное как раньше',
+    testWidgets('дни: название дня 14 и упражнение в дне 14',
         (tester) async {
       await pumpTree(tester, const TrainingDayTable());
       await openDay(tester);
@@ -526,7 +526,11 @@ void main() {
         reason: 'bold дня сохранён',
       );
       expect(fontSizeOf(tester, find.text('2 упражнений')), 14);
-      expect(fontSizeOf(tester, find.text('Жим штанги лёжа')), 16);
+      expect(
+        fontSizeOf(tester, find.text('Жим штанги лёжа')),
+        14,
+        reason: 'дельта: упражнение в дне entryTitle 16 → 14',
+      );
       expect(fontSizeOf(tester, find.textContaining('вес: 50.0')), 14);
     });
   });
@@ -558,6 +562,7 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(fontSizeOf(tester, find.text('Без категории (1)')), 16);
       expect(fontSizeOf(tester, find.text('Тест-день')), 14);
+      expect(fontSizeOf(tester, find.text('Жим штанги лёжа')), 14);
     });
   });
 

@@ -2680,6 +2680,33 @@ void main() {
       expect(daySummary(), startsWith('5 упражнений'));
     });
 
+    testWidgets(
+        'свёрнутый день без выполненных получает значок ❌, раскрытый — нет',
+        (tester) async {
+      await seedSame(date: today(), count: 3);
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+
+      final summaryKey = ValueKey('workoutDaySummary|${today()}');
+      String daySummary() =>
+          tester.widget<Text>(find.byKey(summaryKey)).textSpan!.toPlainText();
+
+      expect(daySummary(), startsWith('3 упражнения'));
+      expect(daySummary(), isNot(contains('❌')));
+
+      final dayTile = find
+          .ancestor(of: find.byKey(summaryKey), matching: find.byType(ListTile))
+          .first;
+      await tester.tap(dayTile);
+      await tester.pumpAndSettle();
+      expect(daySummary(), startsWith('❌ 3 упражнения'));
+
+      await tester.tap(dayTile);
+      await tester.pumpAndSettle();
+      expect(daySummary(), startsWith('3 упражнения'));
+      expect(daySummary(), isNot(contains('❌')));
+    });
+
     testWidgets('все выполнены — статус и количество в сводке дня',
         (tester) async {
       await seedSame(date: today(), count: 3, isExec: true);

@@ -178,17 +178,27 @@ void main() {
   });
 
   group('производные размеры', () {
-    test('дефолтные производные: 11 / 12 / 16', () {
+    test('дефолтные производные: 11 / 12 / 16 / 14', () {
       expect(standard.daySubtitle, 11);
       expect(standard.entryMeta, 12);
       expect(standard.entryEmphasis, 16);
+      expect(standard.trainingDayExerciseTitle, 14);
     });
 
-    test('формулы: day−1, entryDetails−2, entryDetails+2', () {
-      const sizes = TreeFontSizes(day: 20, entryDetails: 18);
+    test('формулы: day−1, entryDetails−2, entryDetails+2, entryTitle−2', () {
+      const sizes = TreeFontSizes(
+        day: 20,
+        entryTitle: 26,
+        entryDetails: 18,
+      );
       expect(sizes.daySubtitle, 19);
       expect(sizes.entryMeta, 16);
       expect(sizes.entryEmphasis, 20);
+      expect(sizes.trainingDayExerciseTitle, 24);
+    });
+
+    test('trainingDayExerciseTitle при entryTitle = 10 → кламп к 9', () {
+      expect(const TreeFontSizes(entryTitle: 10).trainingDayExerciseTitle, 9);
     });
 
     test('entryMeta при entryDetails = 10 → кламп к 9', () {

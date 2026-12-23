@@ -43,6 +43,9 @@ class AppTypography extends ThemeExtension<AppTypography> {
   /// Акцент в данных (`entryDetails + 2`).
   double get entryEmphasis => sizes.entryEmphasis.toDouble();
 
+  /// Название упражнения внутри тренировочного дня (`entryTitle − 2`).
+  double get trainingDayExerciseTitle => sizes.trainingDayExerciseTitle.toDouble();
+
   /// Размеры из текущей темы; без расширения — [standard].
   static AppTypography of(BuildContext context) =>
       Theme.of(context).extension<AppTypography>() ?? standard;

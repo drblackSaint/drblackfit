@@ -28,6 +28,13 @@ void main() {
       expect(typo.daySubtitle, 11.0);
       expect(typo.entryMeta, 12.0);
       expect(typo.entryEmphasis, 16.0);
+      expect(typo.trainingDayExerciseTitle, 14.0);
+      expect(typo.trainingDayExerciseTitle, isA<double>());
+      expect(
+        const AppTypography(TreeFontSizes(entryTitle: 26))
+            .trainingDayExerciseTitle,
+        24.0,
+      );
     });
 
     test('sizes — это TreeFontSizes.standard', () {
