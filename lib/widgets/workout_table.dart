@@ -36,6 +36,12 @@ import '../utils/pluralize.dart';
 import '../constants.dart';
 import 'confirm_delete_dialog.dart';
 
+final RegExp _titleWhitespaceRe = RegExp(r'\s+');
+
+/// Схлопывает пробелы и переносы строк в заголовке карточки до одного пробела.
+String _normalizeTitleText(String value) =>
+    value.replaceAll(_titleWhitespaceRe, ' ').trim();
+
 /// Общий date picker журнала: диапазон 2000–2100, locale ru.
 /// Используется в `_showChangeDateDialog` и внутри
 /// `_RepeatDateDialog` — единая точка настройки диапазона.
@@ -1473,17 +1479,20 @@ class _WorkoutTableState extends State<WorkoutTable> {
     final isExecuted = workout.isExec;
     final isCardio = _exerciseIsCardio[workout.exerciseId] ?? false;
     final isSelected = _selectedIds.contains(workout.id);
-    final exerciseName = _exerciseIdToName[workout.exerciseId] ?? '?';
+    final exerciseName = _normalizeTitleText(
+      _exerciseIdToName[workout.exerciseId] ?? '?',
+    );
     final displayName = isCardio ? '$exerciseName (кардио)' : exerciseName;
-    final categoryName = _exerciseIdToCategoryName[workout.exerciseId] ?? '';
+    final categoryName = _normalizeTitleText(
+      _exerciseIdToCategoryName[workout.exerciseId] ?? '',
+    );
 
     // Объявлено в начале: используется в spans (diff, статус) и в cardColor.
     final typo = AppTypography.of(context);
     final colors = AppColors.of(context);
     final titleStyle = TextStyle(
       fontSize: typo.entryTitle,
-      // `isExtra` даёт bold — сохраняем его при подмене размера.
-      fontWeight: workout.isExtra ? FontWeight.bold : null,
+      fontWeight: FontWeight.normal,
     );
 
     final spans = <TextSpan>[];
@@ -1646,12 +1655,18 @@ class _WorkoutTableState extends State<WorkoutTable> {
                     color: Color.fromARGB(255, 7, 255, 160),
                   )
                 : null,
-            title: Wrap(
-              children: [
-                Text(displayName, style: titleStyle),
-                if (categoryName.isNotEmpty)
-                  Text(' — $categoryName', style: titleStyle),
-              ],
+            title: Text.rich(
+              TextSpan(
+                style: titleStyle,
+                children: [
+                  TextSpan(
+                    text: displayName,
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  if (categoryName.isNotEmpty)
+                    TextSpan(text: ' — $categoryName'),
+                ],
+              ),
             ),
             subtitle: RichText(
               // `RichText` по умолчанию `TextScaler.noScaling`: без явной

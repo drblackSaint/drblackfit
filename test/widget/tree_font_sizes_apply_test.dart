@@ -205,8 +205,11 @@ void main() {
 
   // ==================== Finder-хелперы ====================
 
-  double fontSizeOf(WidgetTester tester, Finder finder) =>
-      tester.widget<Text>(finder).style!.fontSize!;
+  double fontSizeOf(WidgetTester tester, Finder finder) {
+    final text = tester.widget<Text>(finder);
+    return text.style?.fontSize ??
+        (text.textSpan! as TextSpan).style!.fontSize!;
+  }
 
   /// `fontSize` у конкретного спана `Text.rich` (подпись дня в журнале).
   double firstSpanFontSize(WidgetTester tester, Finder finder) {
@@ -292,7 +295,7 @@ void main() {
 
       // Записей две → finder находит два `Text`.
       expect(
-        fontSizeOf(tester, find.text('Жим штанги лёжа').first),
+        fontSizeOf(tester, find.textContaining('Жим штанги лёжа — ').first),
         26,
         reason: 'заголовок карточки',
       );
@@ -436,7 +439,10 @@ void main() {
         12,
       );
       expect(firstSpanFontSize(tester, find.textContaining('Тоннаж')), 11);
-      expect(fontSizeOf(tester, find.text('Жим штанги лёжа').first), 16);
+      expect(
+        fontSizeOf(tester, find.textContaining('Жим штанги лёжа — ').first),
+        16,
+      );
       expect(
         tester.widget<RichText>(cardRichText('1ПМ').first).text.style!.fontSize,
         14,

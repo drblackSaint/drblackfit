@@ -248,6 +248,17 @@ void main() {
     }
   }
 
+  /// Заголовок карточки с названием упражнения и, при наличии, категорией.
+  Finder workoutCardTitle(String displayName) {
+    return find.byWidgetPredicate((widget) {
+      if (widget is! Text) return false;
+      final span = widget.textSpan;
+      if (span == null) return false;
+      final text = span.toPlainText();
+      return text == displayName || text.startsWith('$displayName — ');
+    });
+  }
+
   testWidgets('пустой журнал показывает EmptyState', (tester) async {
     await tester.pumpWidget(wrap());
     await tester.pumpAndSettle();
@@ -368,7 +379,7 @@ void main() {
     /// `Timer` гарантированно выстрелил под FakeAsync. Также
     /// карточка может быть ниже tips-баннера — прокручиваем в видимую зону.
     Future<void> tapWorkoutCard(WidgetTester tester) async {
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       await tester.ensureVisible(nameFinder);
       await tester.pumpAndSettle();
       await tester.tap(nameFinder);
@@ -395,7 +406,7 @@ void main() {
       await tester.pumpWidget(wrap());
       await tester.pumpAndSettle();
 
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       await tester.ensureVisible(nameFinder);
       await tester.pumpAndSettle();
 
@@ -437,7 +448,7 @@ void main() {
 
       expect(store.workouts.first.isExec, isFalse);
 
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       await tester.ensureVisible(nameFinder);
       await tester.pumpAndSettle();
 
@@ -676,7 +687,7 @@ void main() {
       await ensureWorkoutGroupExpanded(tester, today, exerciseId);
 
       // Выделяем все 3 карточки (одиночный тап с задержкой).
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       for (var i = 0; i < 3; i++) {
         await tester.ensureVisible(nameFinder.at(i));
         await tester.pumpAndSettle();
@@ -749,7 +760,7 @@ void main() {
 
       await ensureWorkoutGroupExpanded(tester, today, exerciseId);
 
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       for (var i = 0; i < 3; i++) {
         await tester.ensureVisible(nameFinder.at(i));
         await tester.pumpAndSettle();
@@ -830,7 +841,7 @@ void main() {
         store.exercises.first.id,
       );
       for (var i = 0; i < count; i++) {
-        final nameFinder = find.text(store.exercises.first.name).at(i);
+        final nameFinder = workoutCardTitle(store.exercises.first.name).at(i);
         await tester.ensureVisible(nameFinder);
         await tester.pumpAndSettle();
         await tester.tap(nameFinder);
@@ -933,7 +944,7 @@ void main() {
       await tester.pumpWidget(wrap());
       await tester.pumpAndSettle();
 
-      final cardioLabel = find.text('Бег на дорожке (кардио)');
+      final cardioLabel = workoutCardTitle('Бег на дорожке (кардио)');
       await tester.ensureVisible(cardioLabel);
       await tester.pumpAndSettle();
       await tester.tap(cardioLabel);
@@ -1220,7 +1231,7 @@ void main() {
 
       // Выделяем обе карточки (одиночный тап с задержкой —
       // ручная детекция в _onCardTap).
-      final nameFinder = find.text(store.exercises[0].name);
+      final nameFinder = workoutCardTitle(store.exercises[0].name);
       await tester.ensureVisible(nameFinder);
       await tester.pumpAndSettle();
       await tester.tap(nameFinder);
@@ -1229,7 +1240,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final nameFinder2 = find.text(store.exercises[1].name);
+      final nameFinder2 = workoutCardTitle(store.exercises[1].name);
       await tester.ensureVisible(nameFinder2);
       await tester.pumpAndSettle();
       await tester.tap(nameFinder2);
@@ -1349,8 +1360,8 @@ void main() {
       }
 
       // По два экземпляра A и B — выделяем все четыре.
-      final aCards = find.text(store.exercises[0].name);
-      final bCards = find.text(store.exercises[1].name);
+      final aCards = workoutCardTitle(store.exercises[0].name);
+      final bCards = workoutCardTitle(store.exercises[1].name);
       expect(aCards, findsNWidgets(2));
       expect(bCards, findsNWidgets(2));
       await selectCard(aCards.at(0));
@@ -1464,7 +1475,7 @@ void main() {
     /// идёт year header, затем month/day, и только потом карточки.
     /// Ищем через текст имени упражнения — он есть только внутри
     /// карточки тренировки.
-    Finder workoutCard() => find.text(store.exercises.first.name);
+    Finder workoutCard() => workoutCardTitle(store.exercises.first.name);
 
     testWidgets('открывает то же меню, что и long-press', (tester) async {
       await seedToday();
@@ -1566,7 +1577,7 @@ void main() {
       await tester.pumpWidget(wrap());
       await tester.pumpAndSettle();
 
-      final cardName = find.text(exerciseName);
+      final cardName = workoutCardTitle(exerciseName);
       await tester.ensureVisible(cardName);
       await tester.pumpAndSettle();
 
@@ -1878,7 +1889,7 @@ void main() {
     /// сводка содержит такой же «◐ Выполнено N из M», поэтому статус
     /// ищем только внутри карточки.
     Finder workoutCard() => find.ancestor(
-          of: find.text(store.exercises.first.name),
+          of: workoutCardTitle(store.exercises.first.name),
           matching: find.byType(ListTile),
         );
 
@@ -1894,13 +1905,13 @@ void main() {
     Future<void> pumpInitial(WidgetTester tester) async {
       await tester.pumpWidget(wrap(timer: timer));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text(store.exercises.first.name));
+      await tester.ensureVisible(workoutCardTitle(store.exercises.first.name));
       await tester.pumpAndSettle();
     }
 
     /// Двойной тап без `pumpAndSettle` — работает и при активном таймере.
     Future<void> doubleTapCard(WidgetTester tester) async {
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       await tester.tap(nameFinder);
       await tester.pump(const Duration(milliseconds: 30));
       await tester.tap(nameFinder);
@@ -2104,7 +2115,7 @@ void main() {
     // ── Редактирование: прогресс обрезается, isExec пересчитывается ──
 
     Future<void> selectCard(WidgetTester tester) async {
-      final nameFinder = find.text(store.exercises.first.name);
+      final nameFinder = workoutCardTitle(store.exercises.first.name);
       await tester.ensureVisible(nameFinder);
       await tester.pumpAndSettle();
       await tester.tap(nameFinder);
@@ -2370,7 +2381,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('$name · 3 записи'), findsOneWidget);
-      expect(find.text(name), findsNothing, reason: 'карточки скрыты');
+      expect(workoutCardTitle(name), findsNothing, reason: 'карточки скрыты');
     });
 
     testWidgets('тап по заголовку разворачивает и сворачивает группу',
@@ -2384,11 +2395,11 @@ void main() {
       final header = groupHeader(today(), id);
       await tester.tap(header);
       await tester.pumpAndSettle();
-      expect(find.text(name), findsNWidgets(3));
+      expect(workoutCardTitle(name), findsNWidgets(3));
 
       await tester.tap(header);
       await tester.pumpAndSettle();
-      expect(find.text(name), findsNothing);
+      expect(workoutCardTitle(name), findsNothing);
     });
 
     testWidgets('раскрытая группа: отступ и вертикальная направляющая',
@@ -2418,7 +2429,7 @@ void main() {
       final headerCard =
           find.ancestor(of: header, matching: find.byType(Card)).first;
       final childCard = find
-          .ancestor(of: find.text(name).first, matching: find.byType(Card))
+          .ancestor(of: workoutCardTitle(name).first, matching: find.byType(Card))
           .first;
       expect(
         tester.getTopLeft(childCard).dx,
@@ -2441,7 +2452,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(groupHeader(today(), id), findsNothing);
-      expect(find.text(name), findsOneWidget);
+      expect(workoutCardTitle(name), findsOneWidget);
     });
 
     testWidgets('две группы идут в порядке первого появления', (tester) async {
@@ -2487,7 +2498,7 @@ void main() {
       await tester.pumpAndSettle();
 
       await ensureWorkoutGroupExpanded(tester, today(), id);
-      await tapWorkoutCard(tester, find.text(name).first);
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
       expect(find.text('Удалить'), findsOneWidget);
 
       await tester.tap(groupHeader(today(), id));
@@ -2505,7 +2516,7 @@ void main() {
       await tester.pumpAndSettle();
       await ensureWorkoutGroupExpanded(tester, today(), id);
 
-      final card = find.text(name).first;
+      final card = workoutCardTitle(name).first;
       await tester.ensureVisible(card);
       await tester.tap(card);
       // Без pump между тапами: задержка одиночного тапа ещё не истекла.
@@ -2528,7 +2539,7 @@ void main() {
       await ensureWorkoutGroupExpanded(tester, today(), id);
       expect(groupHeader(today(), id), findsOneWidget);
 
-      final card = find.text(name).first;
+      final card = workoutCardTitle(name).first;
       await tester.ensureVisible(card);
       await tester.tap(card);
       await tester.pump(const Duration(milliseconds: 30));
@@ -2548,7 +2559,7 @@ void main() {
       await tester.pumpAndSettle();
       await ensureWorkoutGroupExpanded(tester, today(), id);
 
-      await tapWorkoutCard(tester, find.text(name).first);
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
       await tester.tap(find.text('Удалить'));
       await tester.pumpAndSettle();
       await tester.tap(find.descendant(
@@ -2559,7 +2570,7 @@ void main() {
 
       expect(store.workouts, hasLength(2));
       expect(find.text('$name · 2 записи'), findsOneWidget);
-      expect(find.text(name), findsNWidgets(2));
+      expect(workoutCardTitle(name), findsNWidgets(2));
 
       await drainUndoTimer(tester);
     });
@@ -2601,7 +2612,10 @@ void main() {
         findsOneWidget,
       );
       await ensureWorkoutGroupExpanded(tester, today(), cardioId);
-      expect(find.text('Бег на дорожке (кардио)'), findsNWidgets(2));
+      expect(
+        workoutCardTitle('Бег на дорожке (кардио)'),
+        findsNWidgets(2),
+      );
     });
 
     testWidgets('после «Повторить» группы целевой даты раскрыты',
@@ -2620,7 +2634,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(groupHeader(today(), store.exercises.first.id), findsOneWidget);
-      expect(find.text(name), findsNWidgets(2),
+      expect(workoutCardTitle(name), findsNWidgets(2),
           reason: 'копии видны без ручного раскрытия');
     });
 
@@ -2704,7 +2718,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('${exercise.name} · 2 записи'), findsOneWidget);
-      expect(find.text(exercise.name), findsNWidgets(2));
+      expect(workoutCardTitle(exercise.name), findsNWidgets(2));
     });
 
     testWidgets('после «Изменить» группа целевого упражнения раскрыта',
@@ -2729,7 +2743,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // B — одиночная карточка, видима при свёрнутой группе A.
-      await tapWorkoutCard(tester, find.text(b.name));
+      await tapWorkoutCard(tester, workoutCardTitle(b.name));
       await tester.tap(find.text('Изменить'));
       await tester.pumpAndSettle();
       await selectExercise(tester, a);
@@ -2737,7 +2751,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('${a.name} · 3 записи'), findsOneWidget);
-      expect(find.text(a.name), findsNWidgets(3));
+      expect(workoutCardTitle(a.name), findsNWidgets(3));
     });
 
     testWidgets('после «Перенести» группы целевой даты раскрыты',
@@ -2763,7 +2777,7 @@ void main() {
       await ensureWorkoutGroupExpanded(tester, yesterday(), id);
 
       for (var i = 0; i < 2; i++) {
-        await tapWorkoutCard(tester, find.text(name).at(i));
+        await tapWorkoutCard(tester, workoutCardTitle(name).at(i));
       }
       await tester.tap(find.text('Перенести'));
       await tester.pumpAndSettle();
@@ -2788,7 +2802,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('$name · 2 записи'), findsOneWidget);
-      expect(find.text(name), findsNWidgets(2));
+      expect(workoutCardTitle(name), findsNWidgets(2));
     });
 
     testWidgets('long-press и правый клик по карточке внутри группы',
@@ -2801,7 +2815,7 @@ void main() {
       await ensureWorkoutGroupExpanded(tester, today(), id);
       expect(groupHeader(today(), id), findsOneWidget);
 
-      await tester.longPress(find.text(name).first);
+      await tester.longPress(workoutCardTitle(name).first);
       await tester.pumpAndSettle();
       expect(find.text('Прогресс'), findsOneWidget);
       expect(find.text('Переместить вниз'), findsOneWidget);
@@ -2811,7 +2825,7 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(
-        find.text(name).last,
+        workoutCardTitle(name).last,
         kind: PointerDeviceKind.mouse,
         buttons: kSecondaryMouseButton,
       );
@@ -2829,7 +2843,7 @@ void main() {
       await tester.pumpAndSettle();
       await ensureWorkoutGroupExpanded(tester, today(), id);
 
-      await tapWorkoutCard(tester, find.text(name).first);
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
       await tester.tap(find.text('Удалить'));
       await tester.pumpAndSettle();
       await tester.tap(find.descendant(
@@ -2844,7 +2858,7 @@ void main() {
 
       expect(store.workouts, hasLength(2));
       expect(find.text('$name · 2 записи'), findsOneWidget);
-      expect(find.text(name), findsNothing,
+      expect(workoutCardTitle(name), findsNothing,
           reason: 'группа снова свёрнута: ключ снят при count < 2');
       await drainUndoTimer(tester);
     });
@@ -2857,8 +2871,8 @@ void main() {
       await tester.pumpAndSettle();
       await ensureWorkoutGroupExpanded(tester, today(), id);
 
-      await tapWorkoutCard(tester, find.text(name).first);
-      await tapWorkoutCard(tester, find.text(name).at(1));
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
+      await tapWorkoutCard(tester, workoutCardTitle(name).at(1));
       await tester.tap(find.text('Удалить'));
       await tester.pumpAndSettle();
       await tester.tap(find.descendant(
@@ -2869,7 +2883,7 @@ void main() {
 
       expect(store.workouts, isEmpty);
       expect(groupHeader(today(), id), findsNothing);
-      expect(find.text(name), findsNothing);
+      expect(workoutCardTitle(name), findsNothing);
       await drainUndoTimer(tester);
     });
 
@@ -2880,7 +2894,7 @@ void main() {
       await tester.pumpWidget(wrap());
       await tester.pumpAndSettle();
       await ensureWorkoutGroupExpanded(tester, today(), id);
-      expect(find.text(name), findsNWidgets(2));
+      expect(workoutCardTitle(name), findsNWidgets(2));
 
       await store.addProfile(ProfileEntry(id: 0, name: 'Второй'));
       await store.switchProfile(store.profiles.last.id);
@@ -2889,7 +2903,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('$name · 2 записи'), findsOneWidget);
-      expect(find.text(name), findsNothing,
+      expect(workoutCardTitle(name), findsNothing,
           reason: 'состояние раскрытия не переносится между профилями');
     });
 
@@ -2903,7 +2917,7 @@ void main() {
       await ensureWorkoutGroupExpanded(tester, today(), id);
       expect(groupHeader(today(), id), findsOneWidget);
 
-      await tapWorkoutCard(tester, find.text(name).first);
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
       await tester.tap(find.text('Удалить'));
       await tester.pumpAndSettle();
       await tester.tap(find.descendant(
@@ -2914,7 +2928,7 @@ void main() {
 
       expect(store.workouts, hasLength(1));
       expect(groupHeader(today(), id), findsNothing);
-      expect(find.text(name), findsOneWidget);
+      expect(workoutCardTitle(name), findsOneWidget);
       await drainUndoTimer(tester);
     });
 
@@ -2926,17 +2940,17 @@ void main() {
       await tester.pumpAndSettle();
       await ensureWorkoutGroupExpanded(tester, today(), id);
       expect(groupHeader(today(), id), findsOneWidget);
-      expect(find.text(name), findsNWidgets(2));
+      expect(workoutCardTitle(name), findsNWidgets(2));
 
       final dayLabel = DateFormat('dd MMMM yyyy, EEEE', 'ru')
           .format(DateTime.now());
       await tester.tap(find.text(dayLabel));
       await tester.pumpAndSettle();
-      expect(find.text(name), findsNothing, reason: 'день свёрнут');
+      expect(workoutCardTitle(name), findsNothing, reason: 'день свёрнут');
 
       await tester.tap(find.text(dayLabel));
       await tester.pumpAndSettle();
-      expect(find.text(name), findsNWidgets(2),
+      expect(workoutCardTitle(name), findsNWidgets(2),
           reason: 'состояние группы пережило сворачивание дня');
     });
 
@@ -2958,7 +2972,7 @@ void main() {
         lessThan(tester.getTopLeft(cardWith('51.0 кг')).dy),
       );
 
-      await tester.longPress(find.text(name).first);
+      await tester.longPress(workoutCardTitle(name).first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Переместить вниз'));
       await tester.pumpAndSettle();
@@ -2967,7 +2981,7 @@ void main() {
         tester.getTopLeft(cardWith('51.0 кг')).dy,
         lessThan(tester.getTopLeft(cardWith('50.0 кг')).dy),
       );
-      expect(find.text(name), findsNWidgets(2));
+      expect(workoutCardTitle(name), findsNWidgets(2));
     });
 
     testWidgets('заголовок группы — карточка с бейджем и превью',
@@ -3068,6 +3082,47 @@ void main() {
         find.descendant(of: header, matching: find.byType(AnimatedRotation)),
       );
       expect(rotation.turns, 0.5);
+    });
+
+    testWidgets(
+        'заголовок карточки: имя жирным, категория обычно, пробелы схлопнуты',
+        (tester) async {
+      final categoryId = await store.addCategory(
+        CategoryEntry(id: 0, name: '  Мио\n  группа\t'),
+      );
+      final exerciseId = await store.addExercise(ExerciseEntry(
+        id: 0,
+        name: '  Жим\n  с   переносами\t',
+        categoryId: categoryId,
+      ));
+      await store.addWorkout(WorkoutEntry(
+        id: 0,
+        date: today(),
+        exerciseId: exerciseId,
+        sets: 3,
+        reps: 10,
+        weight: 50,
+        order: 1,
+      ));
+      await store.markDoubleTapSeen();
+      await store.markLongPressSeen();
+
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+
+      final titleFinder = workoutCardTitle('Жим с переносами');
+      expect(titleFinder, findsOneWidget);
+      final title = tester.widget<Text>(titleFinder);
+      final root = title.textSpan! as TextSpan;
+      expect(root.toPlainText(), 'Жим с переносами — Мио группа');
+      expect(root.style?.fontWeight, FontWeight.normal);
+
+      final spans = root.children!.cast<TextSpan>().toList();
+      expect(spans, hasLength(2));
+      expect(spans.first.text, 'Жим с переносами');
+      expect(spans.first.style?.fontWeight, FontWeight.bold);
+      expect(spans.last.text, ' — Мио группа');
+      expect(spans.last.style?.fontWeight, isNull);
     });
   });
 
