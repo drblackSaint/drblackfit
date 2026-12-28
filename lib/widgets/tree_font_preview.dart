@@ -1,23 +1,23 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../data/tree_font_sizes.dart';
+import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 
-/// Мини-дерево, иллюстрирующее роли размеров шрифта в настройках.
+/// Мини-журнал, иллюстрирующий роли размеров шрифта в настройках.
 ///
-/// Это **не** копия журнала 1:1, а макет уровней: год → месяц → день →
-/// подпись дня → карточка → данные. Строки `entryMeta`/`entryEmphasis`
-/// показаны как иллюстрация ролей (в журнале меты нет, а акцент — только
-/// 🏆). Данные реальные (`'Жим штанги лёжа'` — дефолтное упражнение),
-/// чтобы макет не учил несуществующим записям.
+/// Типографика строк совпадает с журналом тренировок (`WorkoutTable`):
+/// базовые стили ролей берутся из [JournalTextStyles] — единого источника
+/// для журнала и превью. Состав строк повторяет реальный журнал:
+/// год → месяц → день → подпись дня → заголовок группы упражнений →
+/// сводка группы → заголовок карточки (имя bold + ` — категория` обычным) →
+/// данные карточки (жирный вес, inline 🏆).
 ///
 /// Размеры берутся из [sizes], а **не** из темы: экран настроек правит
-/// локальную копию, а тема ещё хранит сохранённые значения. Геттеры
-/// [AppTypography] — `double`, поэтому их можно передавать в
-/// `TextStyle.fontSize` напрямую (int-геттеры `TreeFontSizes` — нельзя).
+/// локальную копию, а тема ещё хранит сохранённые значения.
 ///
-/// Все тексты без `maxLines` и с `softWrap: true`: при максимуме
-/// (32 px) и системном `textScaler` макет переносится, а не обрезается.
+/// Все тексты без `maxLines` и с `softWrap: true`: при максимуме (32 px) и
+/// системном `textScaler` макет переносится, а не обрезается.
 class TreeFontPreview extends StatelessWidget {
   const TreeFontPreview({super.key, required this.sizes});
 
@@ -25,8 +25,13 @@ class TreeFontPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final typo = AppTypography(sizes);
-    final muted = Theme.of(context).colorScheme.onSurface.withAlpha(150);
+    final styles = JournalTextStyles(
+      typo: AppTypography(sizes),
+      textTheme: Theme.of(context).textTheme,
+    );
+    final colors = AppColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final muted = colorScheme.onSurface.withAlpha(140);
 
     Widget line(
       String text,
@@ -36,12 +41,19 @@ class TreeFontPreview extends StatelessWidget {
     }) {
       return Padding(
         padding: EdgeInsets.only(left: indent, top: 2, bottom: 2),
-        child: Text(
-          text,
-          key: key,
-          style: style,
-          softWrap: true,
-        ),
+        child: Text(text, key: key, style: style, softWrap: true),
+      );
+    }
+
+    Widget richLine(
+      TextSpan span,
+      TextStyle style, {
+      required Key key,
+      double indent = 0,
+    }) {
+      return Padding(
+        padding: EdgeInsets.only(left: indent, top: 2, bottom: 2),
+        child: Text.rich(span, style: style, key: key, softWrap: true),
       );
     }
 
@@ -54,50 +66,94 @@ class TreeFontPreview extends StatelessWidget {
           children: [
             line(
               '2026',
-              TextStyle(fontSize: typo.year, fontWeight: FontWeight.bold),
+              styles.yearTitle,
               key: const Key('fontPreviewYear'),
             ),
             line(
               'ЯНВАРЬ (3 дн.)',
-              TextStyle(fontSize: typo.month, fontWeight: FontWeight.w600),
+              styles.monthTitle,
               key: const Key('fontPreviewMonth'),
               indent: 8,
             ),
             line(
               '15 января 2026, ср.',
-              TextStyle(fontSize: typo.day, fontWeight: FontWeight.w500),
+              styles.dayTitle,
               key: const Key('fontPreviewDay'),
               indent: 16,
             ),
-            line(
-              '✅ Выполнено · Тоннаж: 1200 кг',
-              TextStyle(fontSize: typo.daySubtitle),
+            richLine(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: '✅ Выполнено 2 из 2',
+                    style: TextStyle(color: colors.successText),
+                  ),
+                  TextSpan(
+                    text: '  ·  Тоннаж: 1200 кг',
+                    style: TextStyle(color: muted),
+                  ),
+                ],
+              ),
+              styles.daySubtitle,
               key: const Key('fontPreviewDaySubtitle'),
               indent: 16,
             ),
             line(
-              'Жим штанги лёжа',
-              TextStyle(fontSize: typo.entryTitle),
+              'Жим штанги лёжа · 2 записи',
+              styles.groupTitle,
+              key: const Key('fontPreviewGroupTitle'),
+              indent: 24,
+            ),
+            richLine(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: '✅ Выполнено',
+                    style: TextStyle(color: colors.successText),
+                  ),
+                  TextSpan(text: ' · 80 кг', style: TextStyle(color: muted)),
+                ],
+              ),
+              styles.entryMeta,
+              key: const Key('fontPreviewEntryMeta'),
+              indent: 24,
+            ),
+            richLine(
+              TextSpan(
+                style: styles.cardTitle,
+                children: [
+                  TextSpan(
+                    text: 'Жим штанги лёжа',
+                    style: styles.cardTitleName,
+                  ),
+                  const TextSpan(text: ' — Грудь'),
+                ],
+              ),
+              styles.cardTitle,
               key: const Key('fontPreviewEntryTitle'),
               indent: 24,
             ),
-            line(
-              '3×10 | 80 кг | 1ПМ 100.0',
-              TextStyle(fontSize: typo.entryDetails),
-              key: const Key('fontPreviewEntryDetails'),
-              indent: 32,
-            ),
-            line(
-              'Категория: Грудь',
-              TextStyle(fontSize: typo.entryMeta, color: muted),
-              key: const Key('fontPreviewEntryMeta'),
-              indent: 32,
-            ),
-            line(
-              '🏆 Рекорд тонажа',
-              TextStyle(fontSize: typo.entryEmphasis),
-              key: const Key('fontPreviewEntryEmphasis'),
-              indent: 32,
+            Padding(
+              padding: const EdgeInsets.only(left: 32, top: 2, bottom: 2),
+              child: RichText(
+                key: const Key('fontPreviewEntryDetails'),
+                textScaler: MediaQuery.textScalerOf(context),
+                text: TextSpan(
+                  style: styles.entryDetails,
+                  children: [
+                    const TextSpan(text: '3×10  |  '),
+                    const TextSpan(
+                      text: '80 кг',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const TextSpan(
+                      text:
+                          '  |  1ПМ: 100.00  |  5ПМ: 83.33  |  Тоннаж: 1200.0 кг',
+                    ),
+                    TextSpan(text: ' 🏆', style: styles.entryEmphasis),
+                  ],
+                ),
+              ),
             ),
           ],
         ),

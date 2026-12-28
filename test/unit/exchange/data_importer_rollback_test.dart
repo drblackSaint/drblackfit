@@ -16,6 +16,7 @@ import 'package:drblackfit/utils/exchange/import_result.dart';
 import 'package:drblackfit/utils/exchange/sheet_payload.dart';
 import 'package:drblackfit/utils/exchange/sheet_registry.dart';
 import 'package:drblackfit/utils/exchange/zip_csv_writer.dart';
+import 'package:drblackfit/utils/timestamp.dart';
 import 'package:drblackfit/data/workout_entry.dart';
 import 'package:drblackfit/data/base_entry.dart';
 
@@ -113,8 +114,15 @@ void main() {
   }      
 
   test('backup failed → backupFailed, БД не тронута', () async {
-    BackupManager.appDocDirProvider =
-        () async => throw StateError('no disk');
+    // Backup теперь идёт в канонический store.storageDirectory (план 06),
+    // а не в appDocDirProvider. Ломаем создание backup: занимаем имена
+    // `backup_pre_import_<ts>.zip` каталогами на диапазон секунд.
+    final now = DateTime.now();
+    for (var i = -2; i <= 6; i++) {
+      final ts = formatTimestamp(now.add(Duration(seconds: i)));
+      await Directory('${tempDir.path}/backup_pre_import_$ts.zip')
+          .create(recursive: true);
+    }
 
     final payload = SheetPayload(sections: {
       'categories': [

@@ -973,10 +973,8 @@ class _TrainingDayDialogState extends State<_TrainingDayDialog> {
     _nameController = TextEditingController(
       text: widget.initialDay?.name ?? widget.initialName ?? '',
     );
-    // `comment` берём из `initialDay` (редактирование) или из
-    // `initialComment` (сценарий «Создать копию»). Старая ветка
-    // `initialExercises.first.comment` убрана: в `PlannedExercise`
-    // комментарий не сериализуется (конструктор всегда ставит `''`).
+    // `comment` дня берём из `initialDay` (редактирование) или из
+    // `initialComment` (сценарий «Создать копию»).
     _commentController = TextEditingController(
       text: widget.initialDay?.comment ?? widget.initialComment ?? '',
     );

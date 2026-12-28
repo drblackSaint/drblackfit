@@ -540,6 +540,68 @@ void main() {
     });
   });
 
+  group('previewImport при активном карантине', () {
+    const badBytes = [0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D];
+
+    test('UTF-8 quarantine без pending → failed с key quarantine', () async {
+      final workouts = File('${tempDir.path}/workouts.json');
+      await workouts.writeAsBytes(badBytes);
+      final qStore = await AppDataStore.createForTesting();
+      expect(qStore.hasAnyPendingRecovery, isFalse);
+      expect(qStore.hasAnyUnresolvedQuarantine, isTrue);
+      final copies = tempDir.listSync().whereType<File>().where(
+            (f) => f.path.split(RegExp(r'[\\/]')).last
+                .startsWith('workouts.corrupt-'),
+          ).toList();
+      expect(copies, hasLength(1));
+      final copyBytes = await copies.single.readAsBytes();
+
+      final qImporter = DataImporter(
+        store: qStore,
+        registry: SheetRegistry.standard(),
+      );
+      final preview =
+          await qImporter.previewImport(const [], ExportFormat.zipCsv);
+
+      expect(preview.hasErrors, isTrue);
+      expect(preview.errors, hasLength(1));
+      expect(preview.errors.first.sectionName, 'quarantine');
+      expect(preview.errors.first.message, contains('неразрешённый карантин'));
+      // Никаких записей: main/копия не изменены, pending не создан.
+      expect(await workouts.readAsBytes(), badBytes);
+      expect(await copies.single.readAsBytes(), copyBytes);
+      expect(
+        await File('${workouts.path}.recovery-pending.json').exists(),
+        isFalse,
+      );
+    });
+
+    test('legacy quarantine (main нет + .corrupt-*) → failed', () async {
+      final copy = File(
+        '${tempDir.path}/workouts.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsString('not json');
+      final qStore = await AppDataStore.createForTesting();
+      expect(qStore.hasAnyPendingRecovery, isFalse);
+      expect(qStore.hasAnyUnresolvedQuarantine, isTrue);
+      expect(await File('${tempDir.path}/workouts.json').exists(), isFalse);
+
+      final qImporter = DataImporter(
+        store: qStore,
+        registry: SheetRegistry.standard(),
+      );
+      final preview =
+          await qImporter.previewImport(const [], ExportFormat.zipCsv);
+
+      expect(preview.hasErrors, isTrue);
+      expect(preview.errors, hasLength(1));
+      expect(preview.errors.first.sectionName, 'quarantine');
+      expect(preview.errors.first.message, contains('неразрешённый карантин'));
+      expect(await copy.readAsString(), 'not json');
+      expect(await File('${tempDir.path}/workouts.json').exists(), isFalse);
+    });
+  });
+
   // ==================== P2-1: previewImport не бросает ====================
 
   group('P2-1: previewImport не бросает на плохих числах', () {

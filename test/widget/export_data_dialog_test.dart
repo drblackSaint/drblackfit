@@ -319,5 +319,34 @@ void main() {
     expect(captured!.files!.single.mimeType, 'application/zip');
 
     await drainSnackBarTimers(tester);
-  });  
+  });
+
+  group('предупреждение о неразрешённом карантине', () {
+    setUp(() async {
+      await File('${tempDir.path}/workouts.json')
+          .writeAsBytes([0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D]);
+      store = await AppDataStore.createForTesting();
+      expect(store.hasAnyUnresolvedQuarantine, isTrue);
+    });
+
+    testWidgets('показывает неблокирующее предупреждение, кнопка активна',
+        (tester) async {
+      await openDialog(tester, exporter: recorderExporter([]));
+
+      expect(
+        find.textContaining('Внимание: есть неразрешённый карантин. Экспорт '
+            'содержит только текущие данные приложения и не заменяет '
+            'восстановление повреждённых файлов.'),
+        findsOneWidget,
+      );
+      expect(find.text('Поделиться'), findsOneWidget);
+      expect(find.textContaining('Тренировок: 0'), findsOneWidget);
+    });
+  });
+
+  testWidgets('без карантина предупреждения нет', (tester) async {
+    await openDialog(tester, exporter: recorderExporter([]));
+
+    expect(find.textContaining('неразрешённый карантин'), findsNothing);
+  });
 }

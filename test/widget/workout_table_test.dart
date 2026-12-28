@@ -12,6 +12,7 @@ import 'package:drblackfit/data/base_entry.dart';
 import 'package:drblackfit/data/data_manager.dart';
 import 'package:drblackfit/data/day_category_entry.dart';
 import 'package:drblackfit/data/entity_repository.dart';
+import 'package:drblackfit/data/storage_write_gate.dart';
 import 'package:drblackfit/data/measurement_category_entry.dart';
 import 'package:drblackfit/data/measurement_entry.dart';
 import 'package:drblackfit/data/settings_entry.dart';
@@ -119,15 +120,19 @@ class _PendingSettingsManager extends DataManager<SettingsEntry> {
   Future<List<CorruptFile>> listCorruptFiles() async => const [];
 
   @override
-  Future<int> addEntry(SettingsEntry entry) {
+  Future<int> performAddEntry(SettingsEntry entry, StorageLease lease) {
     _pending = true;
-    return super.addEntry(entry);
+    return super.performAddEntry(entry, lease);
   }
 
   @override
-  Future<void> updateEntry(int id, SettingsEntry entry) {
+  Future<void> performUpdateEntry(
+    int id,
+    SettingsEntry entry,
+    StorageLease lease,
+  ) {
     _pending = true;
-    return super.updateEntry(id, entry);
+    return super.performUpdateEntry(id, entry, lease);
   }
 }
 
@@ -156,7 +161,10 @@ class _SkippedWorkoutManager extends DataManager<WorkoutEntry> {
   String? get preSkipSnapshotPath => snapshotPath;
 
   @override
-  Future<void> init() async {}
+  Future<void> performInit({
+    required Directory directory,
+    required StorageLease lease,
+  }) async {}
 
   @override
   Future<List<CorruptFile>> listCorruptFiles() async => corruptFiles;
@@ -520,6 +528,16 @@ void main() {
       expect(store.workouts.first.weight, 50.0);
       expect(store.workouts.first.sets, 3);
       expect(store.workouts.first.reps, 10);
+      expect(
+        workoutCardTitle(store.exercises.first.name),
+        findsOneWidget,
+        reason: 'одиночная запись видна как обычная карточка',
+      );
+      expect(
+        find.byKey(ValueKey('workoutGroup|${today()}|${original.exerciseId}')),
+        findsNothing,
+        reason: 'после Undo одиночная запись не получает заголовок группы',
+      );
 
       await drainSnackBarTimers(tester);
     });
@@ -2861,7 +2879,7 @@ void main() {
       expect(find.text('Переместить вниз'), findsNothing);
     });
 
-    testWidgets('Undo из свёрнутой группы возвращает запись скрытой',
+    testWidgets('Undo из раскрытой группы раскрывает восстановленную запись',
         (tester) async {
       await seedSame(date: today(), count: 2);
       final name = store.exercises.first.name;
@@ -2879,14 +2897,77 @@ void main() {
       ));
       await tester.pumpAndSettle();
       expect(store.workouts, hasLength(1));
+      expect(workoutCardTitle(name), findsOneWidget,
+          reason: 'после удаления одиночная запись видна без заголовка');
 
       await tester.tap(find.text('Отменить'));
       await tester.pumpAndSettle();
 
       expect(store.workouts, hasLength(2));
       expect(find.text('$name · 2 записи'), findsOneWidget);
-      expect(workoutCardTitle(name), findsNothing,
-          reason: 'группа снова свёрнута: ключ снят при count < 2');
+      expect(workoutCardTitle(name), findsNWidgets(2),
+          reason: 'после Undo группа раскрыта: восстановленная запись видна');
+      await drainUndoTimer(tester);
+    });
+
+    testWidgets('Undo из группы из трёх записей сохраняет раскрытие',
+        (tester) async {
+      await seedSame(date: today(), count: 3);
+      final name = store.exercises.first.name;
+      final id = store.exercises.first.id;
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+      await ensureWorkoutGroupExpanded(tester, today(), id);
+
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
+      await tester.tap(find.text('Удалить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Удалить'),
+      ));
+      await tester.pumpAndSettle();
+      expect(store.workouts, hasLength(2));
+      expect(workoutCardTitle(name), findsNWidgets(2));
+
+      await tester.tap(find.text('Отменить'));
+      await tester.pumpAndSettle();
+
+      expect(store.workouts, hasLength(3));
+      expect(find.text('$name · 3 записи'), findsOneWidget);
+      expect(workoutCardTitle(name), findsNWidgets(3),
+          reason: 'группа из 3+ записей остаётся раскрытой и после Undo');
+      await drainUndoTimer(tester);
+    });
+
+    testWidgets('Undo удаления всей группы раскрывает восстановленную группу',
+        (tester) async {
+      await seedSame(date: today(), count: 2);
+      final name = store.exercises.first.name;
+      final id = store.exercises.first.id;
+      await tester.pumpWidget(wrap());
+      await tester.pumpAndSettle();
+      await ensureWorkoutGroupExpanded(tester, today(), id);
+
+      await tapWorkoutCard(tester, workoutCardTitle(name).first);
+      await tapWorkoutCard(tester, workoutCardTitle(name).at(1));
+      await tester.tap(find.text('Удалить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Удалить'),
+      ));
+      await tester.pumpAndSettle();
+      expect(store.workouts, isEmpty);
+      expect(groupHeader(today(), id), findsNothing);
+
+      await tester.tap(find.text('Отменить'));
+      await tester.pumpAndSettle();
+
+      expect(store.workouts, hasLength(2));
+      expect(find.text('$name · 2 записи'), findsOneWidget);
+      expect(workoutCardTitle(name), findsNWidgets(2),
+          reason: 'обе восстановленные записи видны без ручного раскрытия');
       await drainUndoTimer(tester);
     });
 

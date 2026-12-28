@@ -348,29 +348,28 @@ void main() {
             f.path.split(RegExp(r'[\\/]')).last.startsWith('$base.corrupt-'))
         .toList();
 
-    test('невалидный UTF-8 → main переименован, entries пуст, '
-        'wasQuarantined == true', () async {
+    test('невалидный UTF-8 → main остаётся байт-в-байт, entries пуст, '
+        'флаги true', () async {
       await writeBadBytes('profiles.json');
 
       final dm = await makeProfileDM(fileName: 'profiles.json');
 
       expect(dm.getAllEntries(), isEmpty);
       expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isTrue);
       expect(dm.hasPendingRecovery, isFalse);
       expect(dm.skippedCount, 0);
-      // Main исчез (rename, не копия).
-      expect(
-        await File('${tempDir.path}/profiles.json').exists(),
-        isFalse,
-      );
+      // Main остаётся на диске байт-в-байт, рядом ровно одна копия.
+      final main = File('${tempDir.path}/profiles.json');
+      expect(await main.exists(), isTrue);
+      expect(await main.readAsBytes(), badBytes);
       final corrupt = corruptFiles('profiles');
       expect(corrupt, hasLength(1));
-      // Байты сохранены как есть.
       expect(await corrupt.single.readAsBytes(), badBytes);
     });
 
-    test('невалидный UTF-8 → следующий save пишет pending, '
-        'main не воскресает', () async {
+    test('после UTF-8 следующий save пишет pending, main и копия '
+        'не тронуты', () async {
       await writeBadBytes('profiles.json');
       final dm = await makeProfileDM(fileName: 'profiles.json');
       final corrupt = corruptFiles('profiles').single;
@@ -384,16 +383,18 @@ void main() {
             .exists(),
         isTrue,
       );
+      // Main на месте и не изменился.
       expect(
-        await File('${tempDir.path}/profiles.json').exists(),
-        isFalse,
+        await File('${tempDir.path}/profiles.json').readAsBytes(),
+        badBytes,
       );
+      expect(corruptFiles('profiles'), hasLength(1));
       // Карантин не тронут.
       expect(await corrupt.readAsBytes(), before);
     });
 
-    test('невалидный UTF-8 в app_state → карантин без wasQuarantined '
-        'и без pending', () async {
+    test('невалидный UTF-8 в app_state → main остаётся до следующего '
+        'save, флаги false; save перезаписывает main', () async {
       await writeBadBytes('app_state.json');
 
       final dm = DataManager<AppState>(
@@ -404,17 +405,23 @@ void main() {
 
       expect(dm.getAllEntries(), isEmpty);
       expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
       expect(dm.hasPendingRecovery, isFalse);
       expect(hasCorruptFile(tempDir, 'app_state'), isTrue);
+      // До save main остаётся битым.
+      expect(
+        await File('${tempDir.path}/app_state.json').readAsBytes(),
+        badBytes,
+      );
 
       await dm.addEntry(
         AppState(id: 0, currentProfileId: 1, schemaVersion: 1),
       );
       // app_state не ходит в pending: следующий save пишет новый main.
-      expect(
-        await File('${tempDir.path}/app_state.json').exists(),
-        isTrue,
-      );
+      final main = File('${tempDir.path}/app_state.json');
+      expect(await main.exists(), isTrue);
+      final saved = await main.readAsString();
+      expect(saved, contains('"currentProfileId":1'));
       expect(
         await File('${tempDir.path}/app_state.json.recovery-pending.json')
             .exists(),
@@ -422,10 +429,10 @@ void main() {
       );
     });
 
-    test('невалидный UTF-8 в pending обрабатывается как read failed',
-        () async {
-      await File('${tempDir.path}/p.json')
-          .writeAsString('[{"id":1,"name":"main"}]');
+    test('невалидный UTF-8 в pending: main не изменён, pending-corrupt '
+        'одна, источника pending нет', () async {
+      final mainBytes = utf8.encode('[{"id":1,"name":"main"}]');
+      await File('${tempDir.path}/p.json').writeAsBytes(mainBytes);
       await File('${tempDir.path}/p.json.recovery-pending.json')
           .writeAsBytes(badBytes);
 
@@ -435,14 +442,17 @@ void main() {
       expect(dm.getAllEntries().length, 1);
       expect(dm.getAllEntries().first.name, 'main');
       expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isFalse);
       expect(dm.hasPendingRecovery, isFalse);
-      expect(
-        tempDir.listSync().any((e) =>
-            e is File &&
-            e.path.split(RegExp(r'[\\/]')).last
-                .startsWith('p.recovery-pending.corrupt-')),
-        isTrue,
-      );
+      expect(await File('${tempDir.path}/p.json').readAsBytes(), mainBytes);
+      final pendingCorrupt = tempDir.listSync().whereType<File>().where(
+            (e) => e.path
+                .split(RegExp(r'[\\/]'))
+                .last
+                .startsWith('p.recovery-pending.corrupt-'),
+          ).toList();
+      expect(pendingCorrupt, hasLength(1));
+      expect(await pendingCorrupt.single.readAsBytes(), badBytes);
       expect(
         await File('${tempDir.path}/p.json.recovery-pending.json').exists(),
         isFalse,
@@ -454,12 +464,16 @@ void main() {
       await writeBadBytes('profiles.json');
       final dm = await makeProfileDM(fileName: 'profiles.json');
       final corrupt = corruptFiles('profiles').single;
+      final before = await corrupt.readAsBytes();
 
       final attempt = await dm.tryRecoverCorrupt(corrupt);
 
       expect(attempt.success, isFalse);
       expect(attempt.recovered, isEmpty);
-      expect(attempt.error, contains('Не удалось прочитать файл'));
+      expect(attempt.error, contains('невалидный UTF-8'));
+      expect(attempt.error, contains('Выгрузить'));
+      // Байты копии не изменились.
+      expect(await corrupt.readAsBytes(), before);
     });
   });
 
@@ -1724,12 +1738,620 @@ void main() {
       final dm = await makeProfileDM(fileName: 'q.json');
       expect(dm.mainQuarantined, isFalse);
       expect(dm.wasQuarantined, isTrue);
+      // listCorruptFiles содержит и main-копию, и pending-corrupt от
+      // битого pending — берём именно main-копию.
+      final listed = (await dm.listCorruptFiles())
+          .firstWhere((c) => !c.isPendingCorrupt)
+          .file;
 
-      await dm.deleteCorruptFile(stale);
+      await dm.deleteCorruptFile(listed);
 
       expect(await stale.exists(), isFalse);
-      expect(await File('${tempDir.path}/q.json').readAsString(), main);
+      // Последняя main-копия leaf при активном карантине (wasQuarantined
+      // после битого pending) → dismiss: main переписывается текущими
+      // entries (toMap с iconPath:null), копия уходит в .resolved-*;
+      // pending-инцидент не «воскресает».
+      final saved = jsonDecode(
+        await File('${tempDir.path}/q.json').readAsString(),
+      ) as List;
+      expect(saved, hasLength(1));
+      expect((saved.single as Map)['name'], 'main');
       expect(dm.mainQuarantined, isFalse);
+      expect(dm.wasQuarantined, isFalse);
+      final resolved = tempDir.listSync().whereType<File>().where(
+            (f) => f.path.split(RegExp(r'[\\/]')).last
+                .startsWith('q.resolved-'),
+          );
+      expect(resolved, hasLength(1));
+    });
+  });
+
+  // ========== UTF-8 main: dedup, restart, legacy, copy failure, probe ==========
+
+  group('UTF-8 main: dedup, restart, legacy, copy failure, pending probe',
+      () {
+    const badBytes = [0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D];
+
+    Future<void> writeBadBytes(String name) =>
+        File('${tempDir.path}/$name').writeAsBytes(badBytes);
+
+    List<File> corruptFiles(String base, {bool pending = false}) => tempDir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.split(RegExp(r'[\\/]')).last.startsWith(
+              pending
+                  ? '$base.recovery-pending.corrupt-'
+                  : '$base.corrupt-',
+            ))
+        .toList();
+
+    Future<DataManager<ProfileEntry>> makeProfilesDM({
+      bool reference = false,
+    }) async {
+      final dm = DataManager<ProfileEntry>(
+        'profiles.json',
+        ProfileEntry.fromMap,
+        isReferenceTable: reference,
+      );
+      await dm.init();
+      return dm;
+    }
+
+    Future<DataManager<WorkoutEntry>> makeWorkoutsDM() async {
+      final dm = DataManager<WorkoutEntry>(
+        'workouts.json',
+        WorkoutEntry.fromMap,
+      );
+      await dm.init();
+      return dm;
+    }
+
+    const validPendingWorkout =
+        '[{"id":5,"profileId":1,"date":"2026-09-19","exerciseId":1,'
+        '"sets":3,"reps":10,"weight":50.5}]';
+
+    /// Директории-блокеры `<base>.corrupt-<ts>.json.tmp` на окно секунд:
+    /// writeAsBytes/rename копии падают и на Windows, и на POSIX.
+    Future<List<Directory>> createCopyBlockers(String base) async {
+      final now = DateTime.now();
+      final blockers = <Directory>[];
+      for (var i = -2; i <= 30; i++) {
+        final ts = formatTimestamp(now.add(Duration(seconds: i)));
+        final dir = Directory('${tempDir.path}/$base.corrupt-$ts.json.tmp');
+        await dir.create(recursive: true);
+        blockers.add(dir);
+      }
+      return blockers;
+    }
+
+    Future<void> removeBlockers(List<Directory> blockers) async {
+      for (final b in blockers) {
+        if (await b.exists()) await b.delete(recursive: true);
+      }
+    }
+
+    List<File> filesMatching(String base, String marker, String suffix) =>
+        tempDir
+            .listSync()
+            .whereType<File>()
+            .where((f) {
+              final name = f.path.split(RegExp(r'[\\/]')).last;
+              return name.startsWith('$base.$marker') && name.endsWith(suffix);
+            })
+            .toList();
+
+    test('повторный init (новый DataManager) не создаёт вторую копию '
+        'и восстанавливает флаги', () async {
+      await writeBadBytes('profiles.json');
+
+      final dm1 = await makeProfilesDM();
+      expect(dm1.wasQuarantined, isTrue);
+      expect(dm1.mainQuarantined, isTrue);
+      expect(corruptFiles('profiles'), hasLength(1));
+
+      final dm2 = await makeProfilesDM();
+
+      expect(dm2.getAllEntries(), isEmpty);
+      expect(dm2.wasQuarantined, isTrue);
+      expect(dm2.mainQuarantined, isTrue);
+      expect(
+        await File('${tempDir.path}/profiles.json').readAsBytes(),
+        badBytes,
+      );
+      expect(corruptFiles('profiles'), hasLength(1));
+      expect(await corruptFiles('profiles').single.readAsBytes(), badBytes);
+    });
+
+    test('идентичная копия уже лежит рядом → новая не пишется', () async {
+      await writeBadBytes('profiles.json');
+      final pre = File(
+        '${tempDir.path}/profiles.corrupt-2026-01-01T00-00-00.json',
+      );
+      await pre.writeAsBytes(badBytes);
+
+      final dm = await makeProfilesDM();
+
+      expect(dm.mainQuarantined, isTrue);
+      expect(
+        await File('${tempDir.path}/profiles.json').readAsBytes(),
+        badBytes,
+      );
+      expect(corruptFiles('profiles'), hasLength(1));
+      expect(await pre.readAsBytes(), badBytes);
+    });
+
+    test('legacy-сирота: main нет + main-corrupt есть → активный карантин',
+        () async {
+      final copy = File(
+        '${tempDir.path}/profiles.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsBytes(utf8.encode('[{"id":1,"name":"Old"}]'));
+
+      final dm = await makeProfilesDM();
+
+      expect(dm.getAllEntries(), isEmpty);
+      expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      expect(await File('${tempDir.path}/profiles.json').exists(), isFalse);
+      expect(corruptFiles('profiles'), hasLength(1));
+
+      await dm.addEntry(ProfileEntry(id: 0, name: 'A'));
+      expect(
+        await File('${tempDir.path}/profiles.json.recovery-pending.json')
+            .exists(),
+        isTrue,
+      );
+      expect(await File('${tempDir.path}/profiles.json').exists(), isFalse);
+    });
+
+    test('legacy-сирота: main нет + только pending-corrupt → активный '
+        'карантин', () async {
+      final copy = File(
+        '${tempDir.path}/profiles.recovery-pending.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsBytes(badBytes);
+
+      final dm = await makeProfilesDM();
+
+      expect(dm.getAllEntries(), isEmpty);
+      expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      expect(await File('${tempDir.path}/profiles.json').exists(), isFalse);
+      expect(corruptFiles('profiles', pending: true), hasLength(1));
+    });
+
+    test('app_state legacy не активирует флаги', () async {
+      final copy = File(
+        '${tempDir.path}/app_state.corrupt-2026-01-01T10-00-00.json',
+      );
+      await copy.writeAsBytes(badBytes);
+
+      final dm = DataManager<AppState>('app_state.json', AppState.fromMap);
+      await dm.init();
+
+      expect(dm.getAllEntries(), isEmpty);
+      expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
+      expect(await File('${tempDir.path}/app_state.json').exists(), isFalse);
+      expect(await copy.readAsBytes(), badBytes);
+    });
+
+    test('valid pending + bad UTF-8 main: probe создаёт копию, '
+        'mainQuarantined=true, entries из pending; dismiss сохраняет '
+        'main в снимке', () async {
+      await writeBadBytes('profiles.json');
+      final pending = File(
+        '${tempDir.path}/profiles.json.recovery-pending.json',
+      );
+      await pending.writeAsString('[{"id":7,"name":"P"}]');
+
+      final dm = await makeProfilesDM();
+
+      expect(dm.getAllEntries().single.id, 7);
+      expect(dm.getAllEntries().single.name, 'P');
+      expect(dm.hasPendingRecovery, isTrue);
+      expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      expect(
+        await File('${tempDir.path}/profiles.json').readAsBytes(),
+        badBytes,
+      );
+      expect(corruptFiles('profiles'), hasLength(1));
+      expect(await corruptFiles('profiles').single.readAsBytes(), badBytes);
+
+      // Повторный init новой копии не создаёт, флаги и pending живы.
+      final dm2 = await makeProfilesDM();
+      expect(dm2.getAllEntries().single.id, 7);
+      expect(dm2.hasPendingRecovery, isTrue);
+      expect(dm2.mainQuarantined, isTrue);
+      expect(corruptFiles('profiles'), hasLength(1));
+
+      await dm2.dismissQuarantine();
+
+      final main = File('${tempDir.path}/profiles.json');
+      expect(await main.exists(), isTrue);
+      final saved = jsonDecode(await main.readAsString()) as List;
+      expect(saved, hasLength(1));
+      expect((saved.single as Map)['id'], 7);
+      final preMain = filesMatching('profiles', 'pre-dismiss-', '-main.json');
+      expect(preMain, hasLength(1));
+      expect(await preMain.single.readAsBytes(), badBytes);
+      // `.corrupt-*` dismiss не удаляет.
+      expect(corruptFiles('profiles'), hasLength(1));
+      expect(dm2.wasQuarantined, isFalse);
+      expect(dm2.mainQuarantined, isFalse);
+    });
+
+    test('pending + bad main + copy fail (temp-блокер): mainQuarantined=true, '
+        'pending работает, копии нет; после снятия блокера следующий init '
+        'создаёт копию', () async {
+      await writeBadBytes('workouts.json');
+      await File('${tempDir.path}/workouts.json.recovery-pending.json')
+          .writeAsString(validPendingWorkout);
+      final blockers = await createCopyBlockers('workouts');
+      try {
+        final dm = await makeWorkoutsDM();
+
+        expect(dm.getAllEntries(), hasLength(1));
+        expect(dm.getAllEntries().single.id, 5);
+        expect(dm.hasPendingRecovery, isTrue);
+        expect(dm.wasQuarantined, isTrue);
+        expect(dm.mainQuarantined, isTrue);
+        expect(corruptFiles('workouts'), isEmpty);
+        expect(
+          await File('${tempDir.path}/workouts.json').readAsBytes(),
+          badBytes,
+        );
+      } finally {
+        await removeBlockers(blockers);
+      }
+
+      final dm2 = await makeWorkoutsDM();
+      expect(dm2.getAllEntries(), hasLength(1));
+      expect(dm2.getAllEntries().single.id, 5);
+      expect(dm2.hasPendingRecovery, isTrue);
+      expect(dm2.mainQuarantined, isTrue);
+      expect(corruptFiles('workouts'), hasLength(1));
+      expect(await corruptFiles('workouts').single.readAsBytes(), badBytes);
+    });
+
+    test('сбой rename копии (target-блокер): main остаётся, флаги true, '
+        'temp не остаётся (best-effort)', () async {
+      await writeBadBytes('profiles.json');
+      final now = DateTime.now();
+      for (var i = -2; i <= 30; i++) {
+        final ts = formatTimestamp(now.add(Duration(seconds: i)));
+        await Directory('${tempDir.path}/profiles.corrupt-$ts.json')
+            .create(recursive: true);
+      }
+
+      final dm = await makeProfilesDM();
+
+      expect(
+        await File('${tempDir.path}/profiles.json').readAsBytes(),
+        badBytes,
+      );
+      expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      expect(corruptFiles('profiles'), isEmpty);
+      final tempFiles = tempDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.tmp'))
+          .toList();
+      expect(tempFiles, isEmpty);
+    });
+
+    test('legacy leaf: удаление последней копии создаёт main из текущих '
+        'entries и resolved', () async {
+      final copy = File(
+        '${tempDir.path}/workouts.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsString('not json');
+
+      final dm = await makeWorkoutsDM();
+      expect(dm.wasQuarantined, isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      final listed = (await dm.listCorruptFiles()).single.file;
+
+      await dm.deleteCorruptFile(listed);
+
+      expect(await File('${tempDir.path}/workouts.json').exists(), isTrue);
+      expect(await File('${tempDir.path}/workouts.json').readAsString(), '[]');
+      expect(await copy.exists(), isFalse);
+      expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
+      final resolved =
+          filesMatching('workouts', 'resolved-', '.json');
+      expect(resolved, hasLength(1));
+    });
+
+    test('legacy reference без pending: последняя копия защищена, '
+        'флаги сохраняются', () async {
+      final copy = File(
+        '${tempDir.path}/profiles.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsString('[{"id":1,"name":"Old"}]');
+
+      final dm = await makeProfilesDM(reference: true);
+      expect(dm.mainQuarantined, isTrue);
+      final listed = (await dm.listCorruptFiles()).single.file;
+
+      await expectLater(
+        () => dm.deleteCorruptFile(listed),
+        throwsA(isA<RepositoryDeleteRefusedException>()),
+      );
+
+      expect(await File('${tempDir.path}/profiles.json').exists(), isFalse);
+      expect(await copy.exists(), isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      expect(dm.wasQuarantined, isTrue);
+    });
+
+    test('legacy non-main pending-corrupt: удаление не снимает '
+        'main-карантин', () async {
+      final copy = File(
+        '${tempDir.path}/workouts.recovery-pending.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsString('not json');
+
+      final dm = await makeWorkoutsDM();
+      expect(dm.mainQuarantined, isTrue);
+      expect(dm.wasQuarantined, isTrue);
+
+      await dm.deleteCorruptFile(copy);
+
+      expect(await copy.exists(), isFalse);
+      expect(dm.mainQuarantined, isTrue);
+      expect(dm.wasQuarantined, isTrue);
+      expect(await dm.listCorruptFiles(), isEmpty);
+    });
+
+    test('dismiss/delete для B: last leaf copy → main перезаписан, '
+        'copy resolved, pre-dismiss main содержит bad bytes', () async {
+      await writeBadBytes('workouts.json');
+      final dm = await makeWorkoutsDM();
+      final copy = corruptFiles('workouts').single;
+
+      await dm.deleteCorruptFile(copy);
+
+      expect(await File('${tempDir.path}/workouts.json').readAsString(), '[]');
+      expect(await copy.exists(), isFalse);
+      final preMain = filesMatching('workouts', 'pre-dismiss-', '-main.json');
+      expect(preMain, hasLength(1));
+      expect(await preMain.single.readAsBytes(), badBytes);
+      expect(filesMatching('workouts', 'resolved-', '.json'), hasLength(1));
+      expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
+
+      final dm2 = await makeWorkoutsDM();
+      expect(dm2.wasQuarantined, isFalse);
+      expect(dm2.mainQuarantined, isFalse);
+    });
+
+    test('несколько corrupt-копий с разными байтами: dedup не схлопывает, '
+        'main остаётся, счётчик растёт только на новую копию', () async {
+      final early = File(
+        '${tempDir.path}/workouts.corrupt-2025-01-01T00-00-00.json',
+      );
+      final late = File(
+        '${tempDir.path}/workouts.corrupt-2026-01-01T00-00-00.json',
+      );
+      await early.writeAsString('AAA');
+      await late.writeAsString('BBB');
+      await writeBadBytes('workouts.json');
+
+      final dm = await makeWorkoutsDM();
+
+      expect(
+        await File('${tempDir.path}/workouts.json').readAsBytes(),
+        badBytes,
+      );
+      expect(corruptFiles('workouts'), hasLength(3));
+      expect(await dm.listCorruptFiles(), hasLength(3));
+
+      final dm2 = await makeWorkoutsDM();
+      expect(dm2.mainQuarantined, isTrue);
+      expect(corruptFiles('workouts'), hasLength(3));
+    });
+
+    test('ручное удаление main при pending + copy: pending приоритетен, '
+        'mainQuarantined=true по копии, dismiss пишет pending в main',
+        () async {
+      await writeBadBytes('workouts.json');
+      await File('${tempDir.path}/workouts.json.recovery-pending.json')
+          .writeAsString(validPendingWorkout);
+      final dm = await makeWorkoutsDM();
+      expect(dm.mainQuarantined, isTrue);
+      expect(corruptFiles('workouts'), hasLength(1));
+
+      await File('${tempDir.path}/workouts.json').delete();
+
+      final dm2 = await makeWorkoutsDM();
+      expect(dm2.getAllEntries().single.id, 5);
+      expect(dm2.hasPendingRecovery, isTrue);
+      expect(dm2.wasQuarantined, isTrue);
+      expect(dm2.mainQuarantined, isTrue);
+      expect(await File('${tempDir.path}/workouts.json').exists(), isFalse);
+      expect(corruptFiles('workouts'), hasLength(1));
+
+      await dm2.dismissQuarantine();
+
+      final main = File('${tempDir.path}/workouts.json');
+      expect(await main.exists(), isTrue);
+      final saved = jsonDecode(await main.readAsString()) as List;
+      expect(saved.single['id'], 5);
+      expect(corruptFiles('workouts'), hasLength(1));
+      expect(dm2.wasQuarantined, isFalse);
+      expect(dm2.mainQuarantined, isFalse);
+      expect(
+        filesMatching('workouts', 'pre-dismiss-', '-pending.json'),
+        hasLength(1),
+      );
+
+      final dm3 = await makeWorkoutsDM();
+      expect(dm3.wasQuarantined, isFalse);
+    });
+
+    test('ручное удаление main при pending без copy: pending работает, '
+        'mainQuarantined=false, после dismiss main валиден', () async {
+      await writeBadBytes('workouts.json');
+      await File('${tempDir.path}/workouts.json.recovery-pending.json')
+          .writeAsString(validPendingWorkout);
+      final blockers = await createCopyBlockers('workouts');
+      try {
+        final dm = await makeWorkoutsDM();
+        expect(dm.getAllEntries().single.id, 5);
+        expect(dm.hasPendingRecovery, isTrue);
+        expect(dm.mainQuarantined, isTrue);
+        expect(corruptFiles('workouts'), isEmpty);
+      } finally {
+        await removeBlockers(blockers);
+      }
+
+      await File('${tempDir.path}/workouts.json').delete();
+
+      final dm2 = await makeWorkoutsDM();
+      expect(dm2.getAllEntries().single.id, 5);
+      expect(dm2.hasPendingRecovery, isTrue);
+      expect(dm2.wasQuarantined, isTrue);
+      expect(dm2.mainQuarantined, isFalse);
+      expect(await File('${tempDir.path}/workouts.json').exists(), isFalse);
+      expect(corruptFiles('workouts'), isEmpty);
+
+      await dm2.dismissQuarantine();
+      expect(await File('${tempDir.path}/workouts.json').exists(), isTrue);
+
+      final dm3 = await makeWorkoutsDM();
+      expect(dm3.wasQuarantined, isFalse);
+      expect(dm3.mainQuarantined, isFalse);
+    });
+
+    test('ошибка листинга в legacy-проверке не маскируется (POSIX non-root)',
+        () async {
+      if (Platform.isWindows) return;
+      final uid = Platform.isLinux
+          ? (await Process.run('id', ['-u'])).stdout.toString().trim()
+          : '';
+      if (uid == '0') return;
+
+      final temp = await Directory.systemTemp.createTemp('dm_legacy_list_fail_');
+      DataManager.directoryProvider = () async => temp;
+      try {
+        // main отсутствует, каталог существует, но не читается (нет read).
+        await Process.run('chmod', ['111', temp.path]);
+
+        final dm = DataManager<ProfileEntry>(
+          'profiles.json',
+          ProfileEntry.fromMap,
+        );
+        await expectLater(
+          () => dm.init(),
+          throwsA(
+            isA<RepositoryIoException>()
+                .having((e) => e.operation, 'operation', 'load'),
+          ),
+        );
+      } finally {
+        await Process.run('chmod', ['755', temp.path]);
+        await temp.delete(recursive: true);
+        DataManager.directoryProvider = () async => tempDir;
+      }
+    });
+
+    test('reference legacy + pending: dismiss допустим API, main заменяется '
+        'pending, старые байты остаются только в .corrupt-*', () async {
+      final oldBytes = utf8.encode('[{"id":1,"name":"Old"}]');
+      final copy = File(
+        '${tempDir.path}/profiles.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsBytes(oldBytes);
+      await File('${tempDir.path}/profiles.json.recovery-pending.json')
+          .writeAsString('[{"id":1,"name":"New"}]');
+
+      final dm = await makeProfilesDM(reference: true);
+
+      expect(dm.getAllEntries().single.name, 'New');
+      expect(dm.hasPendingRecovery, isTrue);
+      expect(dm.mainQuarantined, isTrue);
+      expect(dm.wasQuarantined, isTrue);
+      expect(corruptFiles('profiles'), hasLength(1));
+
+      await dm.dismissQuarantine();
+
+      final main = File('${tempDir.path}/profiles.json');
+      final saved = jsonDecode(await main.readAsString()) as List;
+      expect(saved, hasLength(1));
+      expect((saved.single as Map)['name'], 'New');
+      // Старые байты остаются только в .corrupt-*.
+      expect(await copy.exists(), isTrue);
+      expect(await copy.readAsBytes(), oldBytes);
+      expect(corruptFiles('profiles'), hasLength(1));
+      // main отсутствовал → pre-dismiss main нет, есть снимок pending.
+      expect(filesMatching('profiles', 'pre-dismiss-', '-main.json'), isEmpty);
+      expect(
+        filesMatching('profiles', 'pre-dismiss-', '-pending.json'),
+        isNotEmpty,
+      );
+      expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
+
+      final dm2 = await makeProfilesDM(reference: true);
+      expect(dm2.getAllEntries().single.name, 'New');
+      expect(dm2.wasQuarantined, isFalse);
+      expect(corruptFiles('profiles'), hasLength(1));
+    });
+
+    test('reference inactive (main валиден): последняя копия архивируется '
+        'в resolved, не удаляется', () async {
+      const main = '[{"id":1,"name":"Main"}]';
+      await File('${tempDir.path}/profiles.json').writeAsString(main);
+      final copy = File(
+        '${tempDir.path}/profiles.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsString('OLD');
+
+      final dm = await makeProfilesDM(reference: true);
+      expect(dm.wasQuarantined, isFalse);
+      expect(dm.mainQuarantined, isFalse);
+      final listed = (await dm.listCorruptFiles()).single.file;
+
+      await dm.deleteCorruptFile(listed);
+
+      expect(await copy.exists(), isFalse);
+      expect(await File('${tempDir.path}/profiles.json').readAsString(), main);
+      expect(corruptFiles('profiles'), isEmpty);
+      expect(await dm.listCorruptFiles(), isEmpty);
+      expect(filesMatching('profiles', 'resolved-', '.json'), hasLength(1));
+    });
+
+    test('reference active + pending: последняя копия остаётся защищённой',
+        () async {
+      await writeBadBytes('profiles.json');
+      final copy = File(
+        '${tempDir.path}/profiles.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsBytes(badBytes);
+      await File('${tempDir.path}/profiles.json.recovery-pending.json')
+          .writeAsString('[{"id":1,"name":"New"}]');
+
+      final dm = await makeProfilesDM(reference: true);
+      expect(dm.mainQuarantined, isTrue);
+      expect(corruptFiles('profiles'), hasLength(1));
+      final listed = (await dm.listCorruptFiles()).single.file;
+
+      await expectLater(
+        () => dm.deleteCorruptFile(listed),
+        throwsA(isA<RepositoryDeleteRefusedException>()),
+      );
+
+      expect(await copy.exists(), isTrue);
+      expect(
+        await File('${tempDir.path}/profiles.json.recovery-pending.json')
+            .exists(),
+        isTrue,
+      );
+      expect(dm.mainQuarantined, isTrue);
     });
   });
 

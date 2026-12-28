@@ -10,6 +10,8 @@ import 'package:share_plus/share_plus.dart';
 import 'package:drblackfit/constants.dart';
 import 'package:drblackfit/data/data_manager.dart';
 import 'package:drblackfit/data/settings_patch.dart';
+import 'package:drblackfit/data/storage_recovery_registry.dart';
+import 'package:drblackfit/data/storage_write_gate.dart';
 import 'package:drblackfit/data/workout_entry.dart';
 import 'package:drblackfit/repositories/app_data_store.dart';
 import 'package:drblackfit/utils/backup_manager.dart';
@@ -20,7 +22,7 @@ import 'package:drblackfit/widgets/workout_table.dart';
 /// restore **настоящего ZIP** в смонтированный журнал с активным выбором.
 ///
 /// Закрывает сценарий 3 § 0.2 (ранее — только ручной acceptance) и Q7.
-/// Реальный I/O (`reloadAll` внутри `performRestoreCore`) выполняется
+/// Реальный I/O (`reloadAll` внутри `performRestoreLocked`) выполняется
 /// через `tester.runAsync` — иначе fake-async его не дождётся.
 void main() {
   late Directory tempDir1;
@@ -33,9 +35,44 @@ void main() {
     await initializeDateFormatting('ru', null);
   });
 
+  Future<RestoreOutcome> restoreLocked({
+    required AppDataStore store,
+    required String zipPath,
+    required String archiveName,
+    required void Function(String) showInfo,
+    required void Function(String) showWarning,
+    required void Function(String) showError,
+  }) async {
+    final exec = await StorageWriteGate.shared.run(
+      (lease) => BackupManager.performRestoreLocked(
+        store: store,
+        appDocDir: store.storageDirectory!,
+        zipPath: zipPath,
+        archiveName: archiveName,
+        lease: lease,
+      ),
+    );
+    for (final message in exec.messages) {
+      switch (message.kind) {
+        case RestoreMessageKind.info:
+          showInfo(message.text);
+          break;
+        case RestoreMessageKind.warning:
+          showWarning(message.text);
+          break;
+        case RestoreMessageKind.error:
+          showError(message.text);
+          break;
+      }
+    }
+    return exec.outcome;
+  }
+
   setUp(() async {
     DataManager.persistChanges = true;
     DataManager.saveDataCallCount = 0;
+    StorageRecoveryRegistry.resetForTests();
+    AppDataStore.debugHook = null;
     originalDirectoryProvider = DataManager.directoryProvider;
 
     tempDir1 = await Directory.systemTemp.createTemp('drblackfit_it_restore1_');
@@ -131,12 +168,10 @@ void main() {
     // ── Боевой путь restore: ZIP → auto-backup → распаковка → reloadAll ──
     RestoreOutcome? outcome;
     await tester.runAsync(() async {
-      outcome = await BackupManager.performRestoreCore(
+      outcome = await restoreLocked(
+        store: store,
         zipPath: zipPath,
         archiveName: 'restore.zip',
-        reload: store.reloadAll,
-        confirm: () async => true,
-        hadData: true,
         showInfo: infos.add,
         showWarning: warnings.add,
         showError: errors.add,

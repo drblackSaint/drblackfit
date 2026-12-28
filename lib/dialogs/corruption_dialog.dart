@@ -48,23 +48,27 @@ String recoverySuccessMessage({
 /// Список по base (порядок — `corruptionCache`, собранный
 /// `refreshCorruptionInfo`). Для каждого base:
 ///  * corruptFiles — с кнопками «Выгрузить» / «Удалить»;
-///  * `hasPending` — блок «N записей в pending», кнопка «Разрешить»
-///    (после подтверждения — `dismissQuarantine`: отказ от восстановления,
-///    pending теряется, main перезаписывается текущими `_entries`);
+///  * `hasPending` — блок «N записей в pending»; для leaf — кнопка
+///    «Разрешить» (после подтверждения — `dismissQuarantine`: отказ от
+///    восстановления, pending теряется, main перезаписывается текущими
+///    `_entries`); для reference — кнопка «Заменить основной файл…» с
+///    отдельным подтверждением (автоматического merge/восстановления нет);
 ///  * reference-таблицы (`isReferenceTable`) — пометка «автовосстановление
-///    недоступно (FK)» (кнопка «Восстановить» появится в PR 5.3);
+///    недоступно (FK)» (кнопка «Восстановить» отсутствует);
 ///  * pending-corrupt (`isPendingCorrupt`) — подпись «pending потерян».
 ///
-/// «Очистить все» — с подтверждением. Удаляет все corruptFiles и
-/// разрешает все pending через `dismissQuarantine`.
+/// «Очистить все» — с подтверждением. Обрабатывает базы раздельно:
+/// удаляет все corruptFiles, leaf-pending разрешает через
+/// `dismissQuarantine`, а reference-pending **не** заменяет пакетно —
+/// добавляет сообщение об ошибке/предупреждении.
 ///
 /// Разрешение карантина для **leaf**-таблиц происходит при удалении
 /// последней main-копии (`DataManager.deleteCorruptFile`: dismiss до
 /// delete, main перезаписывается текущими, возможно пустыми `_entries`).
-/// Для **reference**-таблиц авто-разрешения нет: main не перезаписывается,
-/// карантин остаётся, а если копий больше нет — диалог показывает
-/// read-only блок «копия удалена / перезапустите». Сбой одной базы не
-/// мешает обработать остальные: ошибки собираются и показываются один раз.
+/// Для **reference**-таблиц при активном карантине последняя main-копия
+/// защищена; при неактивном (main валиден, pending нет) она архивируется
+/// в `.resolved-*` (не удаляется). Сбой одной базы не мешает обработать
+/// остальные: ошибки собираются и показываются один раз.
 ///
 /// **Диалог не слушает store.** После действий — `store.refreshCorruptionInfo()`
 /// (или `dismissQuarantine`, который делает `reloadAll`) + `setState`.
@@ -216,56 +220,125 @@ class _CorruptionDialogState extends State<_CorruptionDialog> {
   }
 
   String _deleteBody(CorruptFile file, CorruptionInfo? info) {
-    if (info != null && info.hasPending) {
-      return 'Сначала разрешите несохранённые изменения (pending) кнопкой '
-          '«Разрешить». Копия карантина не удаляется.';
+    // Ветки повторяют фактическую логику `DataManager.deleteCorruptFile`
+    // (порядок важен): текст подтверждения не должен обещать не то, что
+    // произойдёт на диске.
+    if (file.isPendingCorrupt) {
+      return 'Перед удалением будет создан снимок `pre-dismiss-*`; '
+          'активный pending-файл не изменится.';
     }
     final isReference = info?.isReferenceTable ?? false;
-    if (isReference) {
-      return 'Последняя копия справочника не удаляется автоматически. '
-          'Сначала «Выгрузить» её, затем при необходимости удалите вручную.';
+    final hasPending = info?.hasPending ?? false;
+    final mainQuarantined = info?.mainQuarantined ?? false;
+    final wasQuarantined = info?.wasQuarantined ?? false;
+    final isLastMain = _isLastMainCopy(file, info);
+
+    // Последняя main-копия reference при активном карантине — отказ.
+    if (isReference &&
+        isLastMain &&
+        (mainQuarantined || wasQuarantined || hasPending)) {
+      return 'Карантин справочника активен: последняя копия не удаляется. '
+          'Выгрузите её и восстановите данные вручную или из резервной '
+          'копии; при наличии pending замена основного файла выполняется '
+          'только отдельной кнопкой „Заменить основной файл…“ с '
+          'подтверждением.';
     }
-    final canResolve =
-        info != null &&
-        info.mainQuarantined &&
-        !info.hasPending &&
-        _isLastMainCopy(file, info);
-    if (canResolve) {
-      return 'Перед изменением основной файл будет сохранён в '
-          '`pre-dismiss-*`, а копия — в `resolved-*`. Данные не пропадут.';
+    // Последняя main-копия leaf при pending — удаление запрещено.
+    if (isLastMain && hasPending) {
+      return 'Сначала разрешите несохранённые изменения (pending) кнопкой '
+          '„Разрешить“. Копия карантина не удаляется.';
+    }
+    // Последняя main-копия, карантин неактивен (leaf или reference):
+    // копия не удаляется, а переносится в `.resolved-*`.
+    if (isLastMain && !mainQuarantined && !wasQuarantined && !hasPending) {
+      return 'Копия будет перенесена в `.resolved-*` (не удалена); '
+          'основной файл не изменится.';
+    }
+    // Последняя main-копия leaf при активном карантине: снимки + dismiss
+    // + `.resolved-*`; старые байты в активное состояние не входят.
+    if (isLastMain && (mainQuarantined || wasQuarantined) && !hasPending) {
+      return 'Основной файл будет заменён текущими данными приложения '
+          '(возможно, пустым списком), карантин снимется. Если основного '
+          'файла нет, он будет создан из этих данных. Повреждённые байты '
+          'из копии в активное состояние не войдут: они останутся в '
+          'снимке `pre-dismiss-*` и в `.resolved-*`.';
+    }
+    if (info != null && !isLastMain) {
+      return 'Перед удалением будет создан снимок `pre-dismiss-*`; '
+          'другая main-копия останется.';
     }
     return 'Перед удалением будет создан снимок `pre-dismiss-*`.';
   }
 
-  Future<void> _dismiss(String base) async {
-    final ok = await _confirmDismiss(base);
+  Future<void> _dismiss(CorruptionInfo info) async {
+    final ok = await _confirmDismiss(info);
     if (ok != true) return;
-    await _run(() => widget.store.dismissQuarantine(base));
+    await _run(() => widget.store.dismissQuarantine(info.base));
   }
 
-  Future<bool?> _confirmDismiss(String base) => showDialog<bool>(
-    context: context,
-    barrierDismissible: false,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Отклонить несохранённые изменения?'),
-      content: Text(
-        'Pending для $base.json будет отложен, а перед перезаписью '
-        'main создаётся снимок `pre-dismiss-*`. Данные можно будет '
-        'восстановить из снимка.',
+  Future<bool?> _confirmDismiss(CorruptionInfo info) {
+    if (info.isReferenceTable) {
+      final profilesNote = info.base == 'profiles'
+          ? ' Для `profiles` новый pending-профиль (например, id 1) '
+              'заменит активные профили: старый профиль перестанет быть '
+              'видимым, журнал/измерения/дни старого профиля могут '
+              'скрыться, связи по id могут сломаться.'
+          : '';
+      return showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Заменить основной файл справочника?'),
+          content: Text(
+            'Основной файл `${info.base}.json` будет заменён текущими '
+            'данными приложения (pending). Старые записи из него исчезнут '
+            'из активного состояния; их байты останутся в `.corrupt-*` '
+            '(если есть) и, если основной файл существовал, в снимке '
+            '`pre-dismiss-*` main. Если основного файла уже не было '
+            '(legacy), старые байты остаются только в `.corrupt-*`; сам '
+            '`dismissQuarantine()` без `source` его не удаляет.$profilesNote '
+            'Продолжить?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Отмена'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              child: const Text('Заменить основной файл'),
+            ),
+          ],
+        ),
+      );
+    }
+    return showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Отклонить несохранённые изменения?'),
+        content: Text(
+          'Pending для ${info.base}.json будет отложен, а перед перезаписью '
+          'main создаётся снимок `pre-dismiss-*`. Основной файл будет '
+          'заменён текущими данными приложения (возможно, пустым списком); '
+          'если основного файла нет, он будет создан из этих данных. '
+          'Данные можно будет восстановить из снимка.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Отмена'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            child: const Text('Отклонить'),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext, false),
-          child: const Text('Отмена'),
-        ),
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext, true),
-          style: TextButton.styleFrom(foregroundColor: Colors.red),
-          child: const Text('Отклонить'),
-        ),
-      ],
-    ),
-  );
+    );
+  }
 
   Future<void> _onRestore(CorruptFile file) async {
     if (_busy) return;
@@ -341,6 +414,17 @@ class _CorruptionDialogState extends State<_CorruptionDialog> {
           }
         }
         if (info.hasPending) {
+          if (info.isReferenceTable) {
+            // Reference-pending не заменяет основной файл пакетно:
+            // замена — только вручную, отдельной кнопкой и с
+            // подтверждением. Сообщение собирается, остальные базы
+            // обрабатываются дальше.
+            errors.add(
+              '${info.base}.json: pending справочника не заменяет основной '
+              'файл пакетно; откройте запись и подтвердите замену отдельно.',
+            );
+            continue;
+          }
           try {
             await widget.store.dismissQuarantine(info.base);
           } catch (e) {
@@ -369,11 +453,15 @@ class _CorruptionDialogState extends State<_CorruptionDialog> {
       content: const Text(
         'Перед каждой перезаписью создаётся снимок main/pending; '
         'последняя копия leaf сохраняется как `resolved-*`, последняя '
-        'копия справочника не удаляется.\n\n'
+        'копия справочника при активном карантине не удаляется.\n\n'
         'Для журнала, измерений и дней (leaf) основной файл будет '
-        'перезаписан текущим состоянием (возможно пустым) — снимок '
-        'останется.\n\n'
-        'Pending будет отложен, а не удалён безвозвратно.\n\n'
+        'создан или перезаписан текущим состоянием (возможно пустым) — '
+        'снимок останется.\n\n'
+        'Pending справочников не заменяет основной файл пакетно; для них '
+        'замена выполняется только отдельно и с подтверждением. Неактивные '
+        'копии (в т.ч. справочников) переносятся в `.resolved-*`, активные '
+        'последние копии справочников защищены.\n\n'
+        'Pending leaf будет отложен, а не удалён безвозвратно.\n\n'
         'Данные можно будет восстановить из снимков.',
       ),
       actions: [
@@ -481,8 +569,17 @@ class _CorruptionDialogState extends State<_CorruptionDialog> {
               children: [
                 Expanded(
                   child: Text(
-                    'Есть несохранённые изменения после повреждения '
-                    '(pending). Они сохранятся при восстановлении.',
+                    info.isReferenceTable
+                        ? 'Есть несохранённые изменения (pending) для '
+                            'справочника. Автоматического восстановления/'
+                            'слияния нет: замена основного файла выполняется '
+                            'только вручную — кнопкой „Заменить основной '
+                            'файл…“; старые записи из main будут заменены; '
+                            'их байты останутся в `.corrupt-*` (если есть) '
+                            'и, если main существовал, в снимке '
+                            '`pre-dismiss-*` main.'
+                        : 'Есть несохранённые изменения после повреждения '
+                            '(pending). Они сохранятся при восстановлении.',
                     style: TextStyle(
                       fontSize: 12,
                       color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -491,22 +588,28 @@ class _CorruptionDialogState extends State<_CorruptionDialog> {
                 ),
                 const SizedBox(width: 8),
                 TextButton(
-                  onPressed: _busy ? null : () => _dismiss(info.base),
-                  child: const Text('Разрешить'),
+                  onPressed: _busy ? null : () => _dismiss(info),
+                  child: Text(
+                    info.isReferenceTable
+                        ? 'Заменить основной файл…'
+                        : 'Разрешить',
+                  ),
                 ),
               ],
             ),
           ),
-        // «Карантин без копии»: main битый, все `.corrupt-*` удалены.
-        // Действий нет — только предупреждение (read-only состояние).
+        // «Карантин без копии»: main битый/отсутствует, все `.corrupt-*`
+        // удалены. Действий нет — только предупреждение (read-only).
         if (info.corruptFiles.isEmpty && !info.hasPending)
           Padding(
             padding: const EdgeInsets.only(top: 4, bottom: 4),
             child: Text(
               info.mainQuarantined
-                  ? 'Копия удалена, основной файл остаётся повреждённым. '
-                        'Перезапустите приложение, чтобы создать копию '
-                        'заново, или выгрузите данные вручную.'
+                  ? 'Копия удалена, карантин не разрешён. Если основной файл '
+                        'ещё на диске, следующий запуск создаст копию '
+                        'заново; если основной файл отсутствует, '
+                        'автоматически восстановить его нельзя — '
+                        'используйте снимки или резервные копии.'
                   : 'Файлы карантина удалены, карантин не разрешён. '
                         'Перезапустите приложение.',
               style: TextStyle(

@@ -7,11 +7,18 @@ import 'package:share_plus/share_plus.dart';
 import 'package:drblackfit/constants.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:drblackfit/data/data_manager.dart';
+import 'package:drblackfit/data/settings_patch.dart';
+import 'package:drblackfit/data/storage_recovery_registry.dart';
+import 'package:drblackfit/data/storage_write_gate.dart';
+import 'package:drblackfit/repositories/app_data_store.dart';
 import 'package:drblackfit/utils/backup_manager.dart';
+import 'package:drblackfit/utils/timestamp.dart';
 
 void main() {
   late Directory tempDir;
   late Future<bool> Function(File, Directory) defaultExtract;
+  late Future<Directory> Function() originalDirectoryProvider;
 
   setUpAll(() {
     defaultExtract = BackupManager.extractZipToDocsProvider;
@@ -19,6 +26,11 @@ void main() {
 
   setUp(() async {
     tempDir = await Directory.systemTemp.createTemp('drblackfit_bm_');
+    originalDirectoryProvider = DataManager.directoryProvider;
+    DataManager.directoryProvider = () async => tempDir;
+    DataManager.persistChanges = true;
+    StorageRecoveryRegistry.resetForTests();
+    AppDataStore.debugHook = null;
     BackupManager.appDocDirProvider = () async => tempDir;
     BackupManager.tempDirProvider = () async => tempDir;
     BackupManager.extractZipToDocsProvider = defaultExtract;
@@ -29,6 +41,11 @@ void main() {
 
   tearDown(() async {
     BackupManager.extractZipToDocsProvider = defaultExtract;
+    BackupManager.debugOnBuild = null;
+    AppDataStore.debugHook = null;
+    StorageRecoveryRegistry.resetForTests();
+    DataManager.directoryProvider = originalDirectoryProvider;
+    DataManager.persistChanges = true;
     if (await tempDir.exists()) {
       await tempDir.delete(recursive: true);
     }
@@ -65,6 +82,74 @@ void main() {
     return makeZip(files);
   }
 
+  /// Занимает имена `backup_pre_restore_<ts>.zip` каталогами на диапазон
+  /// секунд — авто-бэкап не создаётся (как при сбое записи).
+  Future<void> blockAutoBackups() async {
+    final now = DateTime.now();
+    for (var i = -1; i <= 5; i++) {
+      final ts = formatTimestamp(now.add(Duration(seconds: i)));
+      await Directory('${tempDir.path}/backup_pre_restore_$ts.zip')
+          .create(recursive: true);
+    }
+  }
+
+  /// Новый production-путь restore: реальный store + performRestoreLocked
+  /// под lease; сообщения-данные раздаются в show*-колбэки после выхода.
+  Future<RestoreOutcome> runRestore({
+    required String zipPath,
+    required String archiveName,
+    required bool hadData,
+    required Future<bool> Function() confirm,
+    Future<void> Function()? reload,
+    required void Function(String) showInfo,
+    required void Function(String) showWarning,
+    required void Function(String) showError,
+    bool hasPendingRecovery = false,
+  }) async {
+    // cancelled формирует только внешняя UI-обёртка до захвата lease.
+    if (!await confirm()) return RestoreOutcome.cancelled;
+    if (hasPendingRecovery) {
+      await File('${tempDir.path}/$kWorkoutsFileName.recovery-pending.json')
+          .writeAsString('[]');
+    }
+    final store = await AppDataStore.createForTesting();
+    if (hadData) {
+      await store.patchSettings(const SettingsPatch(age: 31));
+    }
+    AppDataStore.debugHook = (point) async {
+      if (point == 'reload:after-managers' && reload != null) {
+        await reload();
+      }
+    };
+    try {
+      final exec = await StorageWriteGate.shared.run(
+        (lease) => BackupManager.performRestoreLocked(
+          store: store,
+          appDocDir: tempDir,
+          zipPath: zipPath,
+          archiveName: archiveName,
+          lease: lease,
+        ),
+      );
+      for (final message in exec.messages) {
+        switch (message.kind) {
+          case RestoreMessageKind.info:
+            showInfo(message.text);
+            break;
+          case RestoreMessageKind.warning:
+            showWarning(message.text);
+            break;
+          case RestoreMessageKind.error:
+            showError(message.text);
+            break;
+        }
+      }
+      return exec.outcome;
+    } finally {
+      AppDataStore.debugHook = null;
+    }
+  }
+
   // ========== buildZipBytes ==========
 
   group('buildZipBytes', () {
@@ -83,7 +168,8 @@ void main() {
       expect(archive.files.any((f) => f.name == 'workouts.json'), isTrue);
     });
 
-    test('только файлы из _dataFiles попадают в ZIP', () async {
+    test('только файлы из _dataFiles и recovery-артефакты попадают в ZIP',
+        () async {
       await File('${tempDir.path}/workouts.json').writeAsString('[]');
       await File('${tempDir.path}/random.txt').writeAsString('x');
       await File('${tempDir.path}/workouts.json.tmp').writeAsString('{}');
@@ -95,7 +181,8 @@ void main() {
       expect(names, contains('workouts.json'));
       expect(names, isNot(contains('random.txt')));
       expect(names, isNot(contains('workouts.json.tmp')));
-      expect(names, isNot(contains('workouts.corrupt-2026.json')));
+      // `.corrupt-*` теперь recovery-артефакт (D4).
+      expect(names, contains('workouts.corrupt-2026.json'));
     });
 
     test('icons/ попадает в ZIP с относительным путём', () async {
@@ -563,9 +650,9 @@ void main() {
     });
   });
 
-  // ========== performRestoreCore ==========
+  // ========== performRestoreLocked ==========
 
-  group('performRestoreCore', () {
+  group('performRestoreLocked', () {
     Future<RestoreOutcome> run({
       required String zipPath,
       required String archiveName,
@@ -576,7 +663,7 @@ void main() {
       required void Function(String) showWarning,
       required void Function(String) showError,
     }) =>
-        BackupManager.performRestoreCore(
+        runRestore(
           zipPath: zipPath,
           archiveName: archiveName,
           reload: reload ?? () async {},
@@ -604,6 +691,7 @@ void main() {
       // Валидный backup + traversal-нарушитель: `_isDrBlackFitBackup`
       // пропустит, `_extractZipToDocs` упадёт на traversal.
       final badZip = await makeValidBackupWithTraversal();
+      await blockAutoBackups();
       final errors = <String>[];
       final outcome = await run(
         zipPath: badZip.path,
@@ -679,6 +767,7 @@ void main() {
 
     test('success без данных (авто-бэкап null) → success', () async {
       final newZip = await makeValidBackupZip();
+      await blockAutoBackups();
       final infos = <String>[];
       final warnings = <String>[];
       final outcome = await run(
@@ -697,10 +786,10 @@ void main() {
 
     test('hadData: true, авто-бэкап не создан → backupFailedBeforeRestore '
         '(раньше был successWithWarning)', () async {
-      // Валидный ZIP. Файлов на диске нет → `_createAutoBackup`
-      // возвращает null. `hadData: true` (как если бы caller ошибся
-      // или файлы пропали между проверкой и restore) → блокировка.
+      // Валидный ZIP. Создание auto-backup ломаем занятыми именами;
+      // hadData: true → блокировка до распаковки.
       final newZip = await makeValidBackupZip();
+      await blockAutoBackups();
       final errors = <String>[];
       final warnings = <String>[];
       final outcome = await run(
@@ -743,8 +832,9 @@ void main() {
         extractCalled = true;
         return true;
       };
-      // Валидный ZIP, но на диске файлов нет → auto-backup null.
+      // Валидный ZIP; создание auto-backup ломаем занятыми именами.
       final newZip = await makeValidBackupZip();
+      await blockAutoBackups();
       final errors = <String>[];
       final outcome = await run(
         zipPath: newZip.path,
@@ -762,6 +852,7 @@ void main() {
     test('hadData: false, авто-бэкап null → restore продолжается (success)',
         () async {
       final newZip = await makeValidBackupZip();
+      await blockAutoBackups();
       final errors = <String>[];
       final infos = <String>[];
       final outcome = await run(
@@ -801,6 +892,7 @@ void main() {
       // Валидный backup + traversal: `_isDrBlackFitBackup` пропустит,
       // `_extractZipToDocs` упадёт на traversal.
       final zip = await makeValidBackupWithTraversal();
+      await blockAutoBackups();
       final errors = <String>[];
       final outcome = await run(
         zipPath: zip.path,
@@ -958,7 +1050,7 @@ void main() {
     });
   });
 
-  group('performRestoreCore — invalidBackup', () {
+  group('performRestoreLocked — invalidBackup', () {
     test('ZIP с фото → invalidBackup, без auto-backup, без reload',
         () async {
       final zipPath = await _createZip(tempDir, {
@@ -967,7 +1059,7 @@ void main() {
 
       final errors = <String>[];
       var reloadCalled = false;
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'photo.zip',
         reload: () async {
@@ -1008,7 +1100,7 @@ void main() {
       });
 
       final errors = <String>[];
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'book.zip',
         reload: () async {},
@@ -1035,7 +1127,7 @@ void main() {
       final zipPath = await _createZip(tempDir, {});
 
       final errors = <String>[];
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'empty.zip',
         reload: () async {},
@@ -1057,7 +1149,7 @@ void main() {
       final zipPath = await _createZip(tempDir, files);
 
       final errors = <String>[];
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'partial.zip',
         reload: () async {},
@@ -1077,13 +1169,13 @@ void main() {
       final zipPath = await _createZip(tempDir, _allKnownJsonFiles());
 
       // Подменяем распаковку и reload — проверяем только, что
-      // _isDrBlackFitBackup пропустил и performRestoreCore дошёл до конца.
+      // _isDrBlackFitBackup пропустил и performRestoreLocked дошёл до конца.
       BackupManager.extractZipToDocsProvider =
           (_, _) async => true;
       var reloadCalled = false;
 
       final infos = <String>[];
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'valid.zip',
         reload: () async {
@@ -1119,7 +1211,7 @@ void main() {
       await truncated.writeAsBytes(bytes.sublist(0, cutAt));
 
       var reloadCalled = false;
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: truncated.path,
         archiveName: 'truncated_backup.zip',
         reload: () async {
@@ -1142,6 +1234,10 @@ void main() {
   group('buildZipBytes с pending', () {
     test('pending приоритетнее main: в ZIP упакован pending', () async {
       await File('${tempDir.path}/workouts.json')
+          .writeAsString('not json');
+      // D4: raw main при pending обязан быть подтверждён same-base
+      // recovery-артефактом с теми же байтами.
+      await File('${tempDir.path}/workouts.corrupt-2026-01-01T10-00-00.json')
           .writeAsString('not json');
       await File(
               '${tempDir.path}/workouts.json.recovery-pending.json')
@@ -1189,17 +1285,527 @@ void main() {
     });
   });
 
-  // ========== performRestoreCore — pendingRecoveryExists ==========
+  // ========== buildZipBytes: legacy, артефакты, D4 fail-closed ==========
 
-  group('performRestoreCore — pendingRecoveryExists', () {
-    test('hasPendingRecovery: true → pendingRecoveryExists, confirm '
-        'не вызывается, auto-backup не создаётся', () async {
+  group('buildZipBytes: legacy/артефакты/D4', () {
+    const badBytes = [0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D];
+
+    Future<void> writeFile(String name, List<int> bytes) =>
+        File('${tempDir.path}/$name').writeAsBytes(bytes);
+
+    Future<Map<String, List<int>>> zipEntries() async {
+      final bytes = await BackupManager.buildZipBytesForTesting(tempDir);
+      expect(bytes, isNotNull);
+      final archive = ZipDecoder().decodeBytes(bytes!);
+      return {
+        for (final f in archive.files)
+          if (f.isFile) f.name: f.content as List<int>,
+      };
+    }
+
+    Future<bool> isPosixNonRoot() async {
+      if (Platform.isWindows) return false;
+      final uid = Platform.isLinux
+          ? (await Process.run('id', ['-u'])).stdout.toString().trim()
+          : '';
+      return uid != '0';
+    }
+
+    test('только corrupt main-копия (main/pending нет) → backup не null, '
+        'workouts.json = байты копии', () async {
+      final copyBytes = utf8.encode('[{"id":1,"legacy":"copy"}]');
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        copyBytes,
+      );
+
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], copyBytes);
+      expect(
+        entries['workouts.corrupt-2026-01-01T10-00-00.json'],
+        copyBytes,
+      );
+    });
+
+    test('приоритет источника: pending > main > main-corrupt > '
+        'pending-corrupt', () async {
+      await writeFile(
+        'workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json',
+        utf8.encode('PC'),
+      );
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-01.json',
+        utf8.encode('MC'),
+      );
+      // main/pending отсутствуют → приоритет main-corrupt над
+      // pending-corrupt.
+      var entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'MC');
+
+      await writeFile(
+        'workouts.json',
+        utf8.encode('[{"id":1,"main":true}]'),
+      );
+      entries = await zipEntries();
+      expect(
+        utf8.decode(entries['workouts.json']!),
+        contains('"main":true'),
+      );
+
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":2,"pending":true}]'),
+      );
+      entries = await zipEntries();
+      expect(
+        utf8.decode(entries['workouts.json']!),
+        contains('"pending":true'),
+      );
+      // main валиден → подтверждение raw main не требуется; копии —
+      // best-effort артефакты.
+      expect(
+        entries.keys,
+        containsAll([
+          'workouts.corrupt-2026-01-01T10-00-01.json',
+          'workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json',
+        ]),
+      );
+
+      await File('${tempDir.path}/workouts.json').delete();
+      await File('${tempDir.path}/workouts.json.recovery-pending.json')
+          .delete();
+      entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'MC');
+
+      await File('${tempDir.path}/workouts.corrupt-2026-01-01T10-00-01.json')
+          .delete();
+      entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'PC');
+    });
+
+    test('выбор свежей копии по timestamp/path, не по полному имени',
+        () async {
+      // Одинаковый timestamp: _10 vs _2 → path tie-break выбирает _2.
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00_10.json',
+        utf8.encode('A'),
+      );
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00_2.json',
+        utf8.encode('B'),
+      );
+      var entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'B');
+
+      // Более новый timestamp выбирается даже при «меньшем» имени.
+      await writeFile(
+        'workouts.corrupt-2026-01-01T09-59-59_99.json',
+        utf8.encode('OLD'),
+      );
+      await writeFile(
+        'workouts.corrupt-2026-12-31T23-59-59_0.json',
+        utf8.encode('NEW'),
+      );
+      entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'NEW');
+
+      // Невалидный timestamp (epoch 0) не выбирается как свежий.
+      await writeFile(
+        'workouts.corrupt-not-a-timestamp.json',
+        utf8.encode('INVALID'),
+      );
+      entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'NEW');
+
+      // pending-corrupt — те же правила со своим префиксом.
+      for (final f in tempDir.listSync().whereType<File>()) {
+        final n = f.path.split(RegExp(r'[\\/]')).last;
+        if (n.startsWith('workouts.corrupt-')) await f.delete();
+      }
+      await writeFile(
+        'workouts.recovery-pending.corrupt-2026-01-01T10-00-00_10.json',
+        utf8.encode('PA'),
+      );
+      await writeFile(
+        'workouts.recovery-pending.corrupt-2026-01-01T10-00-00_2.json',
+        utf8.encode('PB'),
+      );
+      entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'PB');
+    });
+
+    test('corrupt-артефакты (main и pending) в ZIP; .applied-* и .tmp — '
+        'нет', () async {
+      await writeFile('workouts.json', utf8.encode('[{"id":1}]'));
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        utf8.encode('M'),
+      );
+      await writeFile(
+        'workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json',
+        utf8.encode('P'),
+      );
+      await writeFile(
+        'workouts.applied-2026-01-01T10-00-00.json',
+        utf8.encode('AP'),
+      );
+      await writeFile(
+        'workouts.corrupt-2026-02-02T10-00-00.json.tmp',
+        utf8.encode('TMP'),
+      );
+
+      final entries = await zipEntries();
+      expect(
+        entries.keys,
+        contains('workouts.corrupt-2026-01-01T10-00-00.json'),
+      );
+      expect(
+        entries.keys,
+        contains('workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json'),
+      );
+      expect(
+        entries.keys,
+        isNot(contains('workouts.applied-2026-01-01T10-00-00.json')),
+      );
+      expect(entries.keys.any((n) => n.endsWith('.tmp')), isFalse);
+    });
+
+    test('только recovery-артефакты (.pre-*/.resolved-*), без '
+        'main/pending/corrupt → backup не null, артефакт в ZIP', () async {
+      await writeFile(
+        'workouts.pre-skip-save-2026-01-01T10-00-00.json',
+        utf8.encode('PRE'),
+      );
+      await writeFile(
+        'workouts.resolved-2026-01-01T10-00-00.json',
+        utf8.encode('RES'),
+      );
+
+      final entries = await zipEntries();
+      expect(
+        entries.keys,
+        contains('workouts.pre-skip-save-2026-01-01T10-00-00.json'),
+      );
+      expect(
+        entries.keys,
+        contains('workouts.resolved-2026-01-01T10-00-00.json'),
+      );
+      expect(entries['workouts.json'], utf8.encode('[]'));
+    });
+
+    test('pending-corrupt-only даёт backup (не null) и слот = его байты',
+        () async {
+      await writeFile(
+        'workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json',
+        utf8.encode('PC'),
+      );
+      final entries = await zipEntries();
+      expect(utf8.decode(entries['workouts.json']!), 'PC');
+    });
+
+    // ---- raw main fail-closed (D4) ----
+
+    test('pending + битый main без копии → StateError', () async {
+      await writeFile('workouts.json', badBytes);
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      await expectLater(
+        BackupManager.buildZipBytesForTesting(tempDir),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('workouts'),
+          ),
+        ),
+      );
+    });
+
+    test('pending + битый main + копия с теми же байтами → pending в '
+        'слоте и raw main отдельным entry', () async {
+      final pendingBytes = utf8.encode('[{"id":1,"pending":true}]');
+      await writeFile('workouts.json', badBytes);
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        badBytes,
+      );
+      await writeFile('workouts.json.recovery-pending.json', pendingBytes);
+
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], pendingBytes);
+      expect(
+        entries['workouts.corrupt-2026-01-01T10-00-00.json'],
+        badBytes,
+      );
+    });
+
+    test('pending + битый main + устаревшая копия с другими байтами → '
+        'StateError', () async {
+      await writeFile('workouts.json', badBytes);
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        utf8.encode('OLD'),
+      );
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      await expectLater(
+        BackupManager.buildZipBytesForTesting(tempDir),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('бюджет артефактов: наполнитель 7 МБ вытесняет нужную копию 2 МБ '
+        '→ StateError', () async {
+      await writeFile('workouts.json', badBytes);
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        List<int>.filled(2 * 1024 * 1024, 1),
+      );
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      // Имя сортируется раньше `workouts.corrupt-` ('0' < 'w').
+      await writeFile(
+        '0000.pre-skip-save-2026-01-01T10-00-00.json',
+        List<int>.filled(7 * 1024 * 1024, 2),
+      );
+      await expectLater(
+        BackupManager.buildZipBytesForTesting(tempDir),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('одинаковые байты в артефакте чужого base не засчитываются',
+        () async {
+      await writeFile('workouts.json', badBytes);
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      await writeFile(
+        'profiles.pre-skip-save-2026-01-01T10-00-00.json',
+        badBytes,
+      );
+      await expectLater(
+        BackupManager.buildZipBytesForTesting(tempDir),
+        throwsA(isA<StateError>()),
+      );
+
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        badBytes,
+      );
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], utf8.encode('[{"id":1}]'));
+      expect(
+        entries['workouts.corrupt-2026-01-01T10-00-00.json'],
+        badBytes,
+      );
+    });
+
+    test('pending + валидный main — успех без требования raw main',
+        () async {
+      final mainBytes = utf8.encode('[{"id":1,"main":true}]');
+      final pendingBytes = utf8.encode('[{"id":2,"pending":true}]');
+      await writeFile('workouts.json', mainBytes);
+      await writeFile('workouts.json.recovery-pending.json', pendingBytes);
+
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], pendingBytes);
+    });
+
+    // ---- legacy: main отсутствует + pending + старые копии ----
+
+    test('legacy: main нет + pending + .corrupt-* → успех, выбранная '
+        'копия отдельным entry', () async {
+      final pendingBytes = utf8.encode('[{"id":1,"pending":true}]');
+      final oldBytes = utf8.encode('[{"id":0,"old":true}]');
+      await writeFile('workouts.json.recovery-pending.json', pendingBytes);
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        oldBytes,
+      );
+
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], pendingBytes);
+      expect(
+        entries['workouts.corrupt-2026-01-01T10-00-00.json'],
+        oldBytes,
+      );
+    });
+
+    test('legacy: main нет + pending + only pendingCorrupt → успех, '
+        'выбранная pendingCorrupt отдельным entry', () async {
+      final pendingBytes = utf8.encode('[{"id":1}]');
+      final oldBytes = utf8.encode('POLD');
+      await writeFile('workouts.json.recovery-pending.json', pendingBytes);
+      await writeFile(
+        'workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json',
+        oldBytes,
+      );
+
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], pendingBytes);
+      expect(
+        entries['workouts.recovery-pending.corrupt-2026-01-01T10-00-00.json'],
+        oldBytes,
+      );
+    });
+
+    test('свежий pending без старых копий — подтверждение не требуется',
+        () async {
+      final pendingBytes = utf8.encode('[{"id":1}]');
+      await writeFile('workouts.json.recovery-pending.json', pendingBytes);
+
+      final entries = await zipEntries();
+      expect(entries['workouts.json'], pendingBytes);
+    });
+
+    test('legacy + бюджет: выбранная копия 2 МБ вытесняется → StateError',
+        () async {
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        List<int>.filled(2 * 1024 * 1024, 1),
+      );
+      await writeFile(
+        '0000.pre-skip-save-2026-01-01T10-00-00.json',
+        List<int>.filled(7 * 1024 * 1024, 2),
+      );
+      await expectLater(
+        BackupManager.buildZipBytesForTesting(tempDir),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('legacy: одинаковые байты в чужом base не заменяют выбранную '
+        'workouts-копию', () async {
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      final copyBytes = List<int>.filled(300 * 1024, 7);
+      await writeFile(
+        'workouts.corrupt-2026-01-01T10-00-00.json',
+        copyBytes,
+      );
+      // Чужая таблица с теми же байтами и сортируется раньше.
+      await writeFile('profiles.corrupt-2026-01-01T10-00-00.json', copyBytes);
+      // Наполнитель 7.5 МБ: помещается сам, оставляет место только на
+      // одну 300-КБ копию (profiles сортируется раньше workouts).
+      await writeFile(
+        '0000.pre-skip-save-2026-01-01T10-00-00.json',
+        List<int>.filled(7680 * 1024, 9),
+      );
+      await expectLater(
+        BackupManager.buildZipBytesForTesting(tempDir),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('несколько копий с разными байтами: все — артефакты, слот = '
+        'самая свежая, ни одна не удаляется', () async {
+      await writeFile(
+        'workouts.corrupt-2025-01-01T00-00-00.json',
+        utf8.encode('A'),
+      );
+      await writeFile(
+        'workouts.corrupt-2026-01-01T00-00-00.json',
+        utf8.encode('B'),
+      );
+      final entries = await zipEntries();
+
+      expect(utf8.decode(entries['workouts.json']!), 'B');
+      expect(
+        entries.keys,
+        containsAll([
+          'workouts.corrupt-2025-01-01T00-00-00.json',
+          'workouts.corrupt-2026-01-01T00-00-00.json',
+        ]),
+      );
+      expect(utf8.decode(entries['workouts.corrupt-2025-01-01T00-00-00.json']!),
+          'A');
+      expect(utf8.decode(entries['workouts.corrupt-2026-01-01T00-00-00.json']!),
+          'B');
+      // Ни одна копия не удалена с диска.
+      expect(
+        tempDir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path
+                .split(RegExp(r'[\\/]'))
+                .last
+                .startsWith('workouts.corrupt-'))
+            .length,
+        2,
+      );
+    });
+
+    test('POSIX non-root: main не читается при pending → отказ', () async {
+      if (!await isPosixNonRoot()) return;
+      final main = File('${tempDir.path}/workouts.json');
+      await main.writeAsString('[]');
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      await Process.run('chmod', ['000', main.path]);
+      try {
+        await expectLater(
+          BackupManager.buildZipBytesForTesting(tempDir),
+          throwsA(isA<StateError>()),
+        );
+      } finally {
+        await Process.run('chmod', ['644', main.path]);
+      }
+    });
+
+    test('POSIX non-root: выбранная corrupt-копия не читается → отказ, '
+        'не подменяется более старой', () async {
+      if (!await isPosixNonRoot()) return;
+      await writeFile(
+        'workouts.json.recovery-pending.json',
+        utf8.encode('[{"id":1}]'),
+      );
+      final older = File(
+        '${tempDir.path}/workouts.corrupt-2025-01-01T10-00-00.json',
+      );
+      final chosen = File(
+        '${tempDir.path}/workouts.corrupt-2026-01-01T10-00-00.json',
+      );
+      await older.writeAsString('OLDER');
+      await chosen.writeAsString('CHOSEN');
+      await Process.run('chmod', ['000', chosen.path]);
+      try {
+        await expectLater(
+          BackupManager.buildZipBytesForTesting(tempDir),
+          throwsA(isA<StateError>()),
+        );
+      } finally {
+        await Process.run('chmod', ['644', chosen.path]);
+      }
+    });
+  });
+
+  // ========== performRestoreLocked — pendingRecoveryExists ==========
+
+  group('performRestoreLocked — pendingRecoveryExists', () {
+    test('hasPendingRecovery: true → pendingRecoveryExists (confirm уже '
+        'выполнен внешней обёрткой), auto-backup не создаётся', () async {
       final zipPath = await _createZip(tempDir, _allKnownJsonFiles());
       var confirmCalled = false;
       var reloadCalled = false;
       final errors = <String>[];
 
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'x.zip',
         reload: () async { reloadCalled = true; },
@@ -1212,8 +1818,9 @@ void main() {
       );
 
       expect(outcome, RestoreOutcome.pendingRecoveryExists);
-      expect(confirmCalled, isFalse,
-          reason: 'отказ до confirm — пользователь не подтверждает зря');
+      // Внешняя UI-обёртка подтверждает до захвата lease; locked-ядро
+      // перечитывает pending под lease и отказывает до auto-backup.
+      expect(confirmCalled, isTrue);
       expect(reloadCalled, isFalse);
       expect(errors, hasLength(1));
       expect(errors.first, contains('pending'));
@@ -1231,7 +1838,7 @@ void main() {
       final zipPath = await _createZip(tempDir, _allKnownJsonFiles());
       BackupManager.extractZipToDocsProvider = (_, _) async => true;
 
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'x.zip',
         reload: () async {},
@@ -1252,7 +1859,7 @@ void main() {
       final zipPath = await _createZip(tempDir, {'only.txt': [1]});
       final errors = <String>[];
 
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: zipPath,
         archiveName: 'x.zip',
         reload: () async {},
@@ -1301,7 +1908,7 @@ void main() {
     expect(await extractedFile.readAsBytes(), fileContent);
   });
 
-  group('performRestoreCore — tooLarge', () {
+  group('performRestoreLocked — tooLarge', () {
     /// Создаёт файл разреженного размера [bytes] — без записи байтов
     /// на диск (`truncate`), как в тесте «превышение лимита размера».
     Future<File> sparseFile(String name, int bytes) async {
@@ -1322,7 +1929,7 @@ void main() {
       final errors = <String>[];
       var reloadCalled = false;
 
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: bigFile.path,
         archiveName: 'big_backup.zip',
         reload: () async => reloadCalled = true,
@@ -1354,7 +1961,7 @@ void main() {
         kMaxImportFileSizeBytes,
       );
 
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: boundaryFile.path,
         archiveName: 'boundary_backup.zip',
         reload: () async {},
@@ -1373,7 +1980,7 @@ void main() {
         () async {
       final missing = File('${tempDir.path}/missing_backup.zip');
 
-      final outcome = await BackupManager.performRestoreCore(
+      final outcome = await runRestore(
         zipPath: missing.path,
         archiveName: 'missing_backup.zip',
         reload: () async {},

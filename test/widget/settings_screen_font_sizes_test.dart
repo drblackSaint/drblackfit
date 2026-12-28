@@ -93,9 +93,48 @@ void main() {
   String valueLabel(WidgetTester tester, String key) =>
       tester.widget<Text>(find.byKey(Key('${key}Value'))).data!;
 
-  /// `fontSize` строки превью по её ключу.
+  /// `fontSize` строки превью по её ключу (`Text`/`Text.rich` со `style`).
   double previewFont(WidgetTester tester, String previewKey) =>
       tester.widget<Text>(find.byKey(Key(previewKey))).style!.fontSize!;
+
+  /// Корневой `fontSize` строки данных превью: ключ стоит непосредственно на
+  /// `RichText`, поэтому `previewFont` (ожидающий `Text`) не подходит.
+  double previewRootFontSize(WidgetTester tester, String previewKey) => tester
+      .widget<RichText>(find.byKey(Key(previewKey)))
+      .text
+      .style!
+      .fontSize!;
+
+  /// Эффективный `fontSize` спана с [needle] внутри `RichText` превью:
+  /// сливает стили всех предков `TextSpan` (в т.ч. корневой `entryDetails`).
+  double previewSpanFontSize(
+    WidgetTester tester,
+    String previewKey,
+    String needle,
+  ) {
+    final rt = tester.widget<RichText>(find.byKey(Key(previewKey)));
+    TextStyle? result;
+    void walk(InlineSpan span, TextStyle inherited) {
+      if (result != null || span is! TextSpan) return;
+      final merged = inherited.merge(span.style);
+      if ((span.text ?? '').contains(needle)) {
+        result = merged;
+        return;
+      }
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        walk(child, merged);
+      }
+    }
+
+    walk(rt.text, const TextStyle());
+    if (result == null) {
+      throw StateError(
+        'TextSpan с needle "$needle" не найден в '
+        '"${rt.text.toPlainText()}"',
+      );
+    }
+    return result!.fontSize!;
+  }
 
   /// Программно двигает ползунок: `onChanged` (превью) + `onChangeEnd`
   /// (запись в store), как сделал бы пользователь.
@@ -171,11 +210,28 @@ void main() {
     expect(previewFont(tester, 'fontPreviewMonth'), 18);
     expect(previewFont(tester, 'fontPreviewDay'), 16);
     expect(previewFont(tester, 'fontPreviewEntryTitle'), 22);
-    expect(previewFont(tester, 'fontPreviewEntryDetails'), 12);
+    expect(previewRootFontSize(tester, 'fontPreviewEntryDetails'), 12);
     // Производные — из формулы, а не из состояния формы.
     expect(previewFont(tester, 'fontPreviewDaySubtitle'), 15);
     expect(previewFont(tester, 'fontPreviewEntryMeta'), 10);
-    expect(previewFont(tester, 'fontPreviewEntryEmphasis'), 14);
+    expect(previewSpanFontSize(tester, 'fontPreviewEntryDetails', '🏆'), 14);
+    // Мини-журнал: заголовок группы упражнений — entryTitle.
+    expect(previewFont(tester, 'fontPreviewGroupTitle'), 22);
+
+    // Заголовок карточки: корень — entryTitle обычным, имя — bold,
+    // категория наследует корневой entryTitle (а не entryMeta).
+    final entryTitle = tester.widget<Text>(
+      find.byKey(const Key('fontPreviewEntryTitle')),
+    );
+    final root = entryTitle.textSpan! as TextSpan;
+    expect(root.style!.fontSize, 22);
+    expect(root.style!.fontWeight, FontWeight.normal);
+    final nameSpan = root.children!.first as TextSpan;
+    expect(nameSpan.style!.fontWeight, FontWeight.bold);
+    expect(nameSpan.style!.fontSize, 22);
+    final categorySpan = root.children![1] as TextSpan;
+    expect(categorySpan.style, isNull);
+    expect(categorySpan.text, ' — Грудь');
   });
 
   testWidgets('ползунки в диапазоне 10..32 с шагом 1', (tester) async {
@@ -227,9 +283,10 @@ void main() {
     expect(previewFont(tester, 'fontPreviewMonth'), 28);
     expect(previewFont(tester, 'fontPreviewDay'), 26);
     expect(previewFont(tester, 'fontPreviewEntryTitle'), 24);
-    expect(previewFont(tester, 'fontPreviewEntryDetails'), 18);
+    expect(previewRootFontSize(tester, 'fontPreviewEntryDetails'), 18);
     expect(previewFont(tester, 'fontPreviewEntryMeta'), 16);
-    expect(previewFont(tester, 'fontPreviewEntryEmphasis'), 20);
+    expect(previewSpanFontSize(tester, 'fontPreviewEntryDetails', '🏆'), 20);
+    expect(previewFont(tester, 'fontPreviewGroupTitle'), 24);
 
     // Каждый `onChangeEnd` уже записал своё значение в store.
     expect(store.treeFontSizes.year, 30);
@@ -269,7 +326,7 @@ void main() {
     expect(previewFont(tester, 'fontPreviewMonth'), 14);
     expect(previewFont(tester, 'fontPreviewDay'), 12);
     expect(previewFont(tester, 'fontPreviewEntryTitle'), 16);
-    expect(previewFont(tester, 'fontPreviewEntryDetails'), 14);
+    expect(previewRootFontSize(tester, 'fontPreviewEntryDetails'), 14);
 
     // Остальные поля формы не пострадали.
     final editable = tester.widget<EditableText>(
@@ -445,14 +502,14 @@ void main() {
     }
 
     await tester.ensureVisible(
-      find.byKey(const Key('fontPreviewEntryEmphasis')),
+      find.byKey(const Key('fontPreviewEntryDetails')),
     );
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
     expect(previewFont(tester, 'fontPreviewYear'), 32);
-    expect(previewFont(tester, 'fontPreviewEntryDetails'), 32);
-    expect(previewFont(tester, 'fontPreviewEntryEmphasis'), 34);
+    expect(previewRootFontSize(tester, 'fontPreviewEntryDetails'), 32);
+    expect(previewSpanFontSize(tester, 'fontPreviewEntryDetails', '🏆'), 34);
   });
 
   // ============ 9. textScaler 2.0 ============

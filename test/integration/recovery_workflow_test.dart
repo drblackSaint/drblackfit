@@ -251,4 +251,109 @@ void main() {
       expect(await pendingFile(kWorkoutsFileName).exists(), isTrue);
     },
   );
+
+  // ==================== UTF-8 main: restart-цикл ====================
+
+  const utf8BadBytes = [0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D];
+
+  List<File> utf8MainCopies() => tempDir
+      .listSync()
+      .whereType<File>()
+      .where((f) => f.path
+          .split(RegExp(r'[\\/]'))
+          .last
+          .startsWith('${kWorkoutsFileName.replaceAll('.json', '')}.corrupt-'))
+      .toList();
+
+  test('UTF-8 main: restart1→restart2→pending→restart3', () async {
+    await writeSeedFiles(corruptFile: kWorkoutsFileName);
+    await mainFile(kWorkoutsFileName).writeAsBytes(utf8BadBytes);
+
+    // init #1: main остаётся байт-в-байт, копия одна, флаги активны.
+    final store1 = await AppDataStore.createForTesting();
+    expect(await mainFile(kWorkoutsFileName).readAsBytes(), utf8BadBytes);
+    expect(utf8MainCopies(), hasLength(1));
+    expect(store1.workouts, isEmpty);
+    final info1 = corruptionFor(store1, 'workouts');
+    expect(info1.wasQuarantined, isTrue);
+    expect(info1.mainQuarantined, isTrue);
+    final exId = store1.exercises.first.id;
+
+    // Запись → pending, main/копия не тронуты.
+    final caught = await capturePending(
+      () => store1.addWorkout(workoutFor(exId)),
+      'addWorkout',
+    );
+    expect(caught, isA<PendingWriteException<int>>());
+    final pending = pendingFile(kWorkoutsFileName);
+    expect(
+      jsonDecode(await pending.readAsString()) as List,
+      hasLength(1),
+    );
+    expect(await mainFile(kWorkoutsFileName).readAsBytes(), utf8BadBytes);
+    expect(utf8MainCopies(), hasLength(1));
+
+    // init #2: pending загружен, probe main при pending → mainQuarantined,
+    // вторая копия не создаётся.
+    final store2 = await AppDataStore.createForTesting();
+    expect(store2.workouts, hasLength(1));
+    final info2 = corruptionFor(store2, 'workouts');
+    expect(info2.wasQuarantined, isTrue);
+    expect(info2.hasPending, isTrue);
+    expect(info2.mainQuarantined, isTrue);
+    expect(await mainFile(kWorkoutsFileName).readAsBytes(), utf8BadBytes);
+    expect(utf8MainCopies(), hasLength(1));
+
+    // Вторая запись: pending уже есть → без throw, 2 записи.
+    await store2.addWorkout(workoutFor(exId, comment: 'second'));
+    expect(
+      jsonDecode(await pending.readAsString()) as List,
+      hasLength(2),
+    );
+
+    await store2.dismissQuarantine('workouts');
+    expect(await pending.exists(), isFalse);
+    final afterDismiss = corruptionFor(store2, 'workouts');
+    expect(afterDismiss.wasQuarantined, isFalse);
+    expect(afterDismiss.hasPending, isFalse);
+    final mainList =
+        jsonDecode(await mainFile(kWorkoutsFileName).readAsString()) as List;
+    expect(mainList, hasLength(2));
+
+    // init #3: main валиден, pending нет, копия .corrupt-* остаётся
+    // (dismissQuarantine её не удаляет — это отдельное действие).
+    final store3 = await AppDataStore.createForTesting();
+    expect(store3.workouts, hasLength(2));
+    expect(await pending.exists(), isFalse);
+    expect(utf8MainCopies(), hasLength(1));
+    expect(corruptionFor(store3, 'workouts').wasQuarantined, isFalse);
+    expect(corruptionFor(store3, 'workouts').mainQuarantined, isFalse);
+  });
+
+  test('UTF-8 без pending: init #1 → init #2 → запись в pending', () async {
+    await writeSeedFiles(corruptFile: kWorkoutsFileName);
+    await mainFile(kWorkoutsFileName).writeAsBytes(utf8BadBytes);
+
+    final store1 = await AppDataStore.createForTesting();
+    expect(corruptionFor(store1, 'workouts').wasQuarantined, isTrue);
+    expect(utf8MainCopies(), hasLength(1));
+    final exId = store1.exercises.first.id;
+
+    // init #2 без записи в pending: main всё ещё bad, копия одна,
+    // флаги снова true.
+    final store2 = await AppDataStore.createForTesting();
+    expect(await mainFile(kWorkoutsFileName).readAsBytes(), utf8BadBytes);
+    expect(utf8MainCopies(), hasLength(1));
+    expect(corruptionFor(store2, 'workouts').wasQuarantined, isTrue);
+    expect(corruptionFor(store2, 'workouts').mainQuarantined, isTrue);
+
+    final caught = await capturePending(
+      () => store2.addWorkout(workoutFor(exId)),
+      'addWorkout',
+    );
+    expect(caught, isA<PendingWriteException<int>>());
+    expect(await mainFile(kWorkoutsFileName).readAsBytes(), utf8BadBytes);
+    expect(utf8MainCopies(), hasLength(1));
+    expect(await pendingFile(kWorkoutsFileName).exists(), isTrue);
+  });
 }

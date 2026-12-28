@@ -83,10 +83,15 @@ void main() {
   // до init(). Удобно для проверки миграции.
   Future<AppDataStore> bootstrap({
     Map<String, String> preFiles = const {},
+    Map<String, List<int>> preBytes = const {},
   }) async {
     for (final entry in preFiles.entries) {
       final f = File('${tempDir.path}/${entry.key}');
       await f.writeAsString(entry.value);
+    }
+    for (final entry in preBytes.entries) {
+      final f = File('${tempDir.path}/${entry.key}');
+      await f.writeAsBytes(entry.value);
     }
     return AppDataStore.createForTesting();
   }
@@ -4922,6 +4927,40 @@ void main() {
       expect(store.workouts.length, 2);
       expect(store.pendingOrphanNotice?.workoutsOrphaned, 1);
     });
+
+    test('карантин measurements → deferred=true (влияет на '
+        'categoryOrphaned)', () async {
+      final store = await bootstrap(preFiles: {
+        'measurements.json': 'not json',
+      });
+      expect(store.pendingOrphanNotice, isNotNull);
+      expect(store.pendingOrphanNotice!.deferred, isTrue);
+    });
+
+    test('карантин measurement_categories → deferred=true', () async {
+      final store = await bootstrap(preFiles: {
+        'measurement_categories.json': 'not json',
+      });
+      expect(store.pendingOrphanNotice, isNotNull);
+      expect(store.pendingOrphanNotice!.deferred, isTrue);
+    });
+
+    test('карантин day_categories → deferred=true', () async {
+      final store = await bootstrap(preFiles: {
+        'day_categories.json': 'not json',
+      });
+      expect(store.pendingOrphanNotice, isNotNull);
+      expect(store.pendingOrphanNotice!.deferred, isTrue);
+    });
+
+    test('карантин settings не входит в deferred', () async {
+      final store = await bootstrap(preFiles: {
+        'settings.json': 'not json',
+      });
+      // settings не участвует в orphan-подсчёте: deferred=false, орфанов
+      // нет → отчёт не создаётся.
+      expect(store.pendingOrphanNotice, isNull);
+    });
   });
 
   // ==================== refreshCorruptionInfo ====================
@@ -5972,6 +6011,7 @@ void main() {
       StatefulRepository<ExerciseEntry>? exercises,
       StatefulRepository<CategoryEntry>? categories,
       StatefulRepository<MeasurementCategoryEntry>? measurementCategories,
+      StatefulRepository<DayCategoryEntry>? dayCategories,
       int initialProfileId = 1,
     }) async {
       final store = AppDataStore.withManagers(
@@ -5983,7 +6023,7 @@ void main() {
         measurementCategoryManager: measurementCategories ??
             StatefulRepository<MeasurementCategoryEntry>(),
         measurementManager: measurements,
-        dayCategoryManager: StatefulRepository<DayCategoryEntry>(),
+        dayCategoryManager: dayCategories ?? StatefulRepository<DayCategoryEntry>(),
         profileManager: profiles,
         appStateManager: appState ?? StatefulRepository<AppState>(),
         initialProfileId: initialProfileId,
@@ -5996,6 +6036,7 @@ void main() {
       await store.refreshExercises();
       await store.refreshCategories();
       await store.refreshMeasurementCategories();
+      await store.refreshDayCategories();
       return store;
     }
 
@@ -6256,6 +6297,1029 @@ void main() {
         contains(7),
       );
       expect(measurements.getAllEntries(), hasLength(1));
+    });
+
+    test('deleteDayCategory: сбой удаления категории → дни восстановлены',
+        () async {
+      final trainingDays = StatefulRepository<TrainingDayEntry>(entries: [
+        TrainingDayEntry(
+          id: 1,
+          profileId: 1,
+          name: 'd1',
+          exercises: const [],
+          categoryId: 7,
+          comment: 'keep me',
+        ),
+        TrainingDayEntry(
+          id: 2,
+          profileId: 2,
+          name: 'd2',
+          exercises: const [],
+          categoryId: 8,
+          comment: 'other',
+        ),
+      ]);
+      final dayCategories = StatefulRepository<DayCategoryEntry>(
+        entries: [DayCategoryEntry(id: 7, name: 'c7')],
+        failOnWrite: 1,
+      );
+      final store = await buildStore(
+        trainingDays: trainingDays,
+        workouts: StatefulRepository<WorkoutEntry>(),
+        measurements: StatefulRepository<MeasurementEntry>(),
+        settings: StatefulRepository<SettingsEntry>(),
+        profiles: StatefulRepository<ProfileEntry>(entries: [
+          ProfileEntry(id: 1, name: 'A'),
+          ProfileEntry(id: 2, name: 'B'),
+        ]),
+        dayCategories: dayCategories,
+      );
+      final versionsBefore = store.trainingDaysVersion;
+      final dayVersionsBefore = store.dayCategoriesVersion;
+
+      await expectLater(
+        store.deleteDayCategory(7),
+        throwsA(isA<RepositoryIoException>()),
+      );
+
+      expect(dayCategories.getAllEntries().map((c) => c.id), contains(7));
+      expect(store.dayCategories.map((c) => c.id), contains(7));
+      final restored = trainingDays.getAllEntries().firstWhere((d) => d.id == 1);
+      expect(restored.categoryId, 7);
+      expect(restored.profileId, 1);
+      expect(restored.comment, 'keep me');
+      final cached = store.trainingDays.firstWhere((d) => d.id == 1);
+      expect(cached.categoryId, 7);
+      expect(cached.comment, 'keep me');
+      expect(store.trainingDaysVersion, greaterThan(versionsBefore));
+      expect(store.dayCategoriesVersion, greaterThan(dayVersionsBefore));
+    });
+
+    test('deleteDayCategory: сбой updateAll дней → категория не удалена',
+        () async {
+      final trainingDays = StatefulRepository<TrainingDayEntry>(
+        entries: [
+          TrainingDayEntry(
+            id: 1,
+            profileId: 1,
+            name: 'd1',
+            exercises: const [],
+            categoryId: 7,
+            comment: 'c',
+          ),
+        ],
+        failOnWrite: 1,
+      );
+      final dayCategories = StatefulRepository<DayCategoryEntry>(
+        entries: [DayCategoryEntry(id: 7, name: 'c7')],
+      );
+      final store = await buildStore(
+        trainingDays: trainingDays,
+        workouts: StatefulRepository<WorkoutEntry>(),
+        measurements: StatefulRepository<MeasurementEntry>(),
+        settings: StatefulRepository<SettingsEntry>(),
+        profiles: StatefulRepository<ProfileEntry>(entries: [
+          ProfileEntry(id: 1, name: 'A'),
+          ProfileEntry(id: 2, name: 'B'),
+        ]),
+        dayCategories: dayCategories,
+      );
+
+      await expectLater(
+        store.deleteDayCategory(7),
+        throwsA(isA<RepositoryIoException>()),
+      );
+
+      expect(dayCategories.writes, 0,
+          reason: 'категория не должна удаляться после сбоя updateAll');
+      expect(store.dayCategories.map((c) => c.id), contains(7));
+      expect(trainingDays.getAllEntries().single.categoryId, 7);
+      expect(store.trainingDays.single.categoryId, 7);
+    });
+
+    test('deleteDayCategory: нет связанных дней → категория удаляется',
+        () async {
+      final dayCategories = StatefulRepository<DayCategoryEntry>(
+        entries: [DayCategoryEntry(id: 7, name: 'c7')],
+      );
+      final store = await buildStore(
+        trainingDays: StatefulRepository<TrainingDayEntry>(),
+        workouts: StatefulRepository<WorkoutEntry>(),
+        measurements: StatefulRepository<MeasurementEntry>(),
+        settings: StatefulRepository<SettingsEntry>(),
+        profiles: StatefulRepository<ProfileEntry>(entries: [
+          ProfileEntry(id: 1, name: 'A'),
+          ProfileEntry(id: 2, name: 'B'),
+        ]),
+        dayCategories: dayCategories,
+      );
+
+      await store.deleteDayCategory(7);
+
+      expect(store.dayCategories, isEmpty);
+      expect(dayCategories.getAllEntries(), isEmpty);
+    });
+
+    test('deleteDayCategory: порядок updateAll(дни) → deleteEntry(категория)',
+        () async {
+      final log = <String>[];
+      final trainingDays = StatefulRepository<TrainingDayEntry>(
+        entries: [
+          TrainingDayEntry(
+            id: 1,
+            profileId: 1,
+            name: 'd1',
+            exercises: const [],
+            categoryId: 7,
+          ),
+        ],
+        log: log,
+        label: 'days',
+      );
+      final dayCategories = StatefulRepository<DayCategoryEntry>(
+        entries: [DayCategoryEntry(id: 7, name: 'c7')],
+        log: log,
+        label: 'cats',
+      );
+      final store = await buildStore(
+        trainingDays: trainingDays,
+        workouts: StatefulRepository<WorkoutEntry>(),
+        measurements: StatefulRepository<MeasurementEntry>(),
+        settings: StatefulRepository<SettingsEntry>(),
+        profiles: StatefulRepository<ProfileEntry>(entries: [
+          ProfileEntry(id: 1, name: 'A'),
+          ProfileEntry(id: 2, name: 'B'),
+        ]),
+        dayCategories: dayCategories,
+      );
+
+      await store.deleteDayCategory(7);
+
+      expect(
+        log.indexOf('days.updateAll'),
+        lessThan(log.indexOf('cats.deleteEntry')),
+      );
+    });
+  });
+
+  // ==================== UTF-8 main: restart/reload/legacy ====================
+
+  group('UTF-8 main: restart/reload/legacy', () {
+    const badBytes = [0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D];
+
+    Future<void> writeBad(String fileName) =>
+        File('${tempDir.path}/$fileName').writeAsBytes(badBytes);
+
+    File file(String name) => File('${tempDir.path}/$name');
+
+    List<File> corruptFiles(String base, {bool pending = false}) => tempDir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.split(RegExp(r'[\\/]')).last.startsWith(
+              pending
+                  ? '$base.recovery-pending.corrupt-'
+                  : '$base.corrupt-',
+            ))
+        .toList();
+
+    CorruptionInfo infoFor(AppDataStore store, String base) =>
+        store.corruptionCache!.firstWhere((i) => i.base == base);
+
+    WorkoutEntry workout(int exerciseId, {String date = '2026-09-19'}) =>
+        WorkoutEntry(
+          id: 0,
+          date: date,
+          exerciseId: exerciseId,
+          sets: 3,
+          reps: 10,
+          weight: 50.0,
+        );
+
+    test('workouts: restart1→restart2 сохраняет main, копию и активный '
+        'карантин; запись идёт в pending', () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      expect(s1.workouts, hasLength(1));
+      await writeBad('workouts.json');
+
+      final s2 = await bootstrap();
+      expect(s2.workouts, isEmpty);
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+      expect(s2.hasAnyUnresolvedQuarantine, isTrue);
+      final i2 = infoFor(s2, 'workouts');
+      expect(i2.wasQuarantined, isTrue);
+      expect(i2.mainQuarantined, isTrue);
+
+      await expectLater(
+        () => s2.addWorkout(workout(exId, date: '2026-09-20')),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(
+        await file('workouts.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+      expect(corruptFiles('workouts'), hasLength(1));
+
+      final s3 = await bootstrap();
+      expect(s3.workouts, hasLength(1));
+      expect(s3.workouts.single.date, '2026-09-20');
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+      expect(s3.hasAnyUnresolvedQuarantine, isTrue);
+      final i3 = infoFor(s3, 'workouts');
+      expect(i3.wasQuarantined, isTrue);
+      expect(i3.mainQuarantined, isTrue);
+      expect(i3.hasPending, isTrue);
+
+      // Pending уже есть — повторного false→true throw нет.
+      await s3.addWorkout(workout(exId, date: '2026-09-21'));
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+
+      final s4 = await bootstrap();
+      expect(
+        (s4.workouts.map((w) => w.date).toList()..sort()),
+        ['2026-09-20', '2026-09-21'],
+      );
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+    });
+
+    test('measurements: restart-инварианты leaf', () async {
+      final s1 = await bootstrap();
+      await s1.addMeasurement(MeasurementEntry(
+        id: 0,
+        categoryId: s1.measurementCategories.first.id,
+        value: 80.0,
+        date: '2026-09-19',
+      ));
+      expect(s1.measurements, hasLength(1));
+      await writeBad('measurements.json');
+
+      final s2 = await bootstrap();
+      expect(s2.measurements, isEmpty);
+      expect(await file('measurements.json').readAsBytes(), badBytes);
+      expect(corruptFiles('measurements'), hasLength(1));
+      expect(infoFor(s2, 'measurements').wasQuarantined, isTrue);
+      expect(infoFor(s2, 'measurements').mainQuarantined, isTrue);
+      await expectLater(
+        () => s2.addMeasurement(MeasurementEntry(
+          id: 0,
+          categoryId: s2.measurementCategories.first.id,
+          value: 81.0,
+          date: '2026-09-20',
+        )),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('measurements.json').readAsBytes(), badBytes);
+
+      final s3 = await bootstrap();
+      expect(s3.measurements, hasLength(1));
+      expect(s3.measurements.single.date, '2026-09-20');
+      expect(await file('measurements.json').readAsBytes(), badBytes);
+      expect(corruptFiles('measurements'), hasLength(1));
+      expect(infoFor(s3, 'measurements').wasQuarantined, isTrue);
+      expect(infoFor(s3, 'measurements').mainQuarantined, isTrue);
+    });
+
+    test('trainingday: restart-инварианты leaf', () async {
+      final s1 = await bootstrap();
+      await s1.addTrainingDay(
+        TrainingDayEntry(id: 0, name: 'Day', exercises: []),
+      );
+      expect(s1.trainingDays, hasLength(1));
+      await writeBad('trainingday.json');
+
+      final s2 = await bootstrap();
+      expect(s2.trainingDays, isEmpty);
+      expect(await file('trainingday.json').readAsBytes(), badBytes);
+      expect(corruptFiles('trainingday'), hasLength(1));
+      expect(infoFor(s2, 'trainingday').wasQuarantined, isTrue);
+      expect(infoFor(s2, 'trainingday').mainQuarantined, isTrue);
+      await expectLater(
+        () => s2.addTrainingDay(
+          TrainingDayEntry(id: 0, name: 'Day2', exercises: []),
+        ),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('trainingday.json').readAsBytes(), badBytes);
+
+      final s3 = await bootstrap();
+      expect(s3.trainingDays, hasLength(1));
+      expect(s3.trainingDays.single.name, 'Day2');
+      expect(await file('trainingday.json').readAsBytes(), badBytes);
+      expect(corruptFiles('trainingday'), hasLength(1));
+      expect(infoFor(s3, 'trainingday').wasQuarantined, isTrue);
+    });
+
+    test('in-session reloadAll: активный UTF-8 карантин восстанавливается',
+        () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      await writeBad('workouts.json');
+
+      final store = await bootstrap();
+      expect(infoFor(store, 'workouts').wasQuarantined, isTrue);
+
+      await store.reloadAll();
+
+      expect(infoFor(store, 'workouts').wasQuarantined, isTrue);
+      expect(infoFor(store, 'workouts').mainQuarantined, isTrue);
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+      await expectLater(
+        () => store.addWorkout(workout(exId)),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(
+        await file('workouts.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+    });
+
+    test('recovery другой таблицы не сбрасывает UTF-8 карантин', () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      await writeBad('workouts.json');
+      await file('settings.json').writeAsString('not json');
+
+      final store = await bootstrap();
+      expect(infoFor(store, 'workouts').wasQuarantined, isTrue);
+      expect(infoFor(store, 'settings').wasQuarantined, isTrue);
+
+      await store.dismissQuarantine('settings');
+
+      expect(infoFor(store, 'workouts').wasQuarantined, isTrue);
+      expect(infoFor(store, 'workouts').mainQuarantined, isTrue);
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+      await expectLater(
+        () => store.addWorkout(workout(exId)),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+    });
+
+    test('profiles: два рестарта без разрешения — дефолт не создан, '
+        'app_state не переписан, журнал профиля 2 виден', () async {
+      final s1 = await bootstrap();
+      final p1 = s1.profiles.first;
+      await s1.updateProfile(p1.id, p1.copyWith(name: 'A'));
+      final p2id = await s1.addProfile(ProfileEntry(id: 0, name: 'B'));
+      await s1.switchProfile(p2id);
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      await s1.addMeasurement(MeasurementEntry(
+        id: 0,
+        categoryId: s1.measurementCategories.first.id,
+        value: 80.0,
+        date: '2026-09-19',
+      ));
+      await s1.addTrainingDay(
+        TrainingDayEntry(id: 0, name: 'Day', exercises: []),
+      );
+      await s1.patchSettings(const SettingsPatch(weight: 77.5));
+      expect(s1.currentProfileId, p2id);
+      final appStateBytes = await file('app_state.json').readAsBytes();
+      await writeBad('profiles.json');
+
+      final s2 = await bootstrap();
+      expect(s2.profiles, isEmpty);
+      expect(s2.currentProfileId, p2id);
+      expect(s2.workouts, hasLength(1));
+      expect(s2.measurements, hasLength(1));
+      expect(s2.trainingDays, hasLength(1));
+      expect(s2.settings?.weight, 77.5);
+      expect(s2.canMutate, isFalse);
+      await expectLater(
+        () => s2.addWorkout(workout(exId, date: '2026-09-20')),
+        throwsA(isA<RepositoryQuarantinedException>()),
+      );
+      expect(await file('app_state.json').readAsBytes(), appStateBytes);
+      expect(corruptFiles('profiles'), hasLength(1));
+      expect(infoFor(s2, 'profiles').wasQuarantined, isTrue);
+      expect(infoFor(s2, 'profiles').mainQuarantined, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.profiles, isEmpty);
+      expect(s3.currentProfileId, p2id);
+      expect(s3.workouts, hasLength(1));
+      expect(s3.measurements, hasLength(1));
+      expect(s3.trainingDays, hasLength(1));
+      expect(s3.settings?.weight, 77.5);
+      expect(await file('app_state.json').readAsBytes(), appStateBytes);
+      expect(corruptFiles('profiles'), hasLength(1));
+    });
+
+    test('categories: дефолты не создаются после двух рестартов', () async {
+      final s1 = await bootstrap();
+      expect(s1.categories, hasLength(7));
+      expect(s1.exercises, hasLength(32));
+      final categoryIds = {
+        for (final e in s1.exercises) e.id: e.categoryId,
+      };
+      await writeBad('categories.json');
+
+      final s2 = await bootstrap();
+      expect(s2.categories, isEmpty);
+      expect(infoFor(s2, 'categories').wasQuarantined, isTrue);
+      expect(infoFor(s2, 'categories').mainQuarantined, isTrue);
+      expect(s2.exercises, hasLength(32));
+      for (final e in s2.exercises) {
+        expect(e.categoryId, categoryIds[e.id]);
+      }
+
+      final s3 = await bootstrap();
+      expect(s3.categories, isEmpty);
+      expect(s3.exercises, hasLength(32));
+      expect(infoFor(s3, 'categories').wasQuarantined, isTrue);
+      expect(corruptFiles('categories'), hasLength(1));
+    });
+
+    test('exercises: дефолты не создаются после двух рестартов', () async {
+      final s1 = await bootstrap();
+      expect(s1.exercises, hasLength(32));
+      await writeBad('exercises.json');
+
+      final s2 = await bootstrap();
+      expect(s2.exercises, isEmpty);
+      expect(s2.categories, hasLength(7));
+      expect(infoFor(s2, 'exercises').wasQuarantined, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.exercises, isEmpty);
+      expect(s3.categories, hasLength(7));
+      expect(infoFor(s3, 'exercises').wasQuarantined, isTrue);
+      expect(corruptFiles('exercises'), hasLength(1));
+    });
+
+    test('measurement_categories: дефолты не создаются после двух рестартов',
+        () async {
+      final s1 = await bootstrap();
+      expect(s1.measurementCategories, hasLength(15));
+      await writeBad('measurement_categories.json');
+
+      final s2 = await bootstrap();
+      expect(s2.measurementCategories, isEmpty);
+      expect(infoFor(s2, 'measurement_categories').wasQuarantined, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.measurementCategories, isEmpty);
+      expect(infoFor(s3, 'measurement_categories').wasQuarantined, isTrue);
+      expect(corruptFiles('measurement_categories'), hasLength(1));
+    });
+
+    test('settings: incomplete и deferred после рестартов, запись в pending',
+        () async {
+      await bootstrap();
+      await writeBad('settings.json');
+
+      final s2 = await bootstrap();
+      expect(s2.settings, isNull);
+      expect(s2.allSettings, isEmpty);
+      expect(infoFor(s2, 'settings').wasQuarantined, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.settings, isNull);
+      expect(s3.allSettings, isEmpty);
+      expect(infoFor(s3, 'settings').wasQuarantined, isTrue);
+      await expectLater(
+        () => s3.patchSettings(const SettingsPatch(weight: 80.0)),
+        throwsA(isA<PendingWriteExceptionVoid>()),
+      );
+      expect(await file('settings.json').readAsBytes(), badBytes);
+      expect(
+        await file('settings.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+    });
+
+    test('day_categories: incomplete, deferred, запись в pending', () async {
+      final s1 = await bootstrap();
+      await s1.addDayCategory(DayCategoryEntry(id: 0, name: 'День'));
+      await writeBad('day_categories.json');
+
+      final s2 = await bootstrap();
+      expect(s2.dayCategories, isEmpty);
+      expect(infoFor(s2, 'day_categories').wasQuarantined, isTrue);
+      expect(s2.pendingOrphanNotice, isNotNull);
+      expect(s2.pendingOrphanNotice!.deferred, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.dayCategories, isEmpty);
+      expect(infoFor(s3, 'day_categories').wasQuarantined, isTrue);
+      await expectLater(
+        () => s3.addDayCategory(DayCategoryEntry(id: 0, name: 'День2')),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('day_categories.json').readAsBytes(), badBytes);
+      expect(
+        await file('day_categories.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+    });
+
+    test('measurement_categories: incomplete, deferred, запись в pending',
+        () async {
+      await bootstrap();
+      await writeBad('measurement_categories.json');
+
+      final s2 = await bootstrap();
+      expect(s2.measurementCategories, isEmpty);
+      expect(infoFor(s2, 'measurement_categories').wasQuarantined, isTrue);
+      expect(s2.pendingOrphanNotice, isNotNull);
+      expect(s2.pendingOrphanNotice!.deferred, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.measurementCategories, isEmpty);
+      await expectLater(
+        () => s3.addMeasurementCategory(
+          MeasurementCategoryEntry(id: 0, name: 'Новая', targetValue: 0),
+        ),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(
+        await file('measurement_categories.json').readAsBytes(),
+        badBytes,
+      );
+      expect(
+        await file('measurement_categories.json.recovery-pending.json')
+            .exists(),
+        isTrue,
+      );
+    });
+
+    test('measurements: incomplete, deferred, запись в pending', () async {
+      final s1 = await bootstrap();
+      await s1.addMeasurement(MeasurementEntry(
+        id: 0,
+        categoryId: s1.measurementCategories.first.id,
+        value: 80.0,
+        date: '2026-09-19',
+      ));
+      await writeBad('measurements.json');
+
+      final s2 = await bootstrap();
+      expect(s2.measurements, isEmpty);
+      expect(infoFor(s2, 'measurements').wasQuarantined, isTrue);
+      expect(s2.pendingOrphanNotice, isNotNull);
+      expect(s2.pendingOrphanNotice!.deferred, isTrue);
+
+      final s3 = await bootstrap();
+      expect(s3.measurements, isEmpty);
+      await expectLater(
+        () => s3.addMeasurement(MeasurementEntry(
+          id: 0,
+          categoryId: s3.measurementCategories.first.id,
+          value: 81.0,
+          date: '2026-09-20',
+        )),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('measurements.json').readAsBytes(), badBytes);
+      expect(
+        await file('measurements.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+    });
+
+    test('legacy-сирота profiles: main нет, .corrupt-* есть, pending нет',
+        () async {
+      final s1 = await bootstrap();
+      final p1 = s1.profiles.first;
+      await s1.updateProfile(p1.id, p1.copyWith(name: 'A'));
+      final p2id = await s1.addProfile(ProfileEntry(id: 0, name: 'B'));
+      await s1.switchProfile(p2id);
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      final oldProfiles = await file('profiles.json').readAsBytes();
+      final appStateBytes = await file('app_state.json').readAsBytes();
+      await file('profiles.json').delete();
+      await file('profiles.corrupt-2026-01-01T00-00-00.json')
+          .writeAsBytes(oldProfiles);
+
+      final s2 = await bootstrap();
+      expect(s2.profiles, isEmpty);
+      expect(s2.currentProfileId, p2id);
+      expect(s2.workouts, hasLength(1));
+      expect(s2.canMutate, isFalse);
+      expect(infoFor(s2, 'profiles').wasQuarantined, isTrue);
+      expect(infoFor(s2, 'profiles').mainQuarantined, isTrue);
+      expect(await file('app_state.json').readAsBytes(), appStateBytes);
+
+      final s3 = await bootstrap();
+      expect(s3.profiles, isEmpty);
+      expect(s3.currentProfileId, p2id);
+      expect(s3.workouts, hasLength(1));
+      expect(s3.canMutate, isFalse);
+      expect(await file('app_state.json').readAsBytes(), appStateBytes);
+      expect(corruptFiles('profiles'), hasLength(1));
+      expect(await file('profiles.json').exists(), isFalse);
+    });
+
+    test('legacy-сирота workouts: main нет + copy, запись в pending, '
+        'backup-worthy', () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      final oldWorkouts = await file('workouts.json').readAsBytes();
+      await file('workouts.json').delete();
+      await file('workouts.corrupt-2026-01-01T00-00-00.json')
+          .writeAsBytes(oldWorkouts);
+
+      final s2 = await bootstrap();
+      expect(s2.workouts, isEmpty);
+      expect(infoFor(s2, 'workouts').wasQuarantined, isTrue);
+      expect(infoFor(s2, 'workouts').mainQuarantined, isTrue);
+      await expectLater(
+        () => s2.addWorkout(workout(exId, date: '2026-09-20')),
+        throwsA(isA<PendingWriteException<int>>()),
+      );
+      expect(await file('workouts.json').exists(), isFalse);
+      expect(
+        await file('workouts.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+      expect(s2.hasBackupWorthyData, isTrue);
+    });
+
+    test('main+copy+pending отсутствуют → свежая установка (D1)', () async {
+      final s1 = await bootstrap();
+      await s1.addWorkout(workout(s1.exercises.first.id));
+      await s1.addProfile(ProfileEntry(id: 0, name: 'B'));
+
+      for (final name in ['profiles.json', 'workouts.json']) {
+        final main = file(name);
+        if (await main.exists()) await main.delete();
+        final pending = File('${main.path}.recovery-pending.json');
+        if (await pending.exists()) await pending.delete();
+      }
+      for (final f in tempDir.listSync().whereType<File>()) {
+        final n = f.path.split(RegExp(r'[\\/]')).last;
+        if (n.startsWith('profiles.corrupt-') ||
+            n.startsWith('workouts.corrupt-') ||
+            n.startsWith('profiles.recovery-pending.corrupt-') ||
+            n.startsWith('workouts.recovery-pending.corrupt-')) {
+          await f.delete();
+        }
+      }
+      expect(s1.profiles, hasLength(2));
+
+      final s2 = await bootstrap();
+      expect(s2.profiles, hasLength(1));
+      expect(s2.profiles.single.name, 'Основной');
+      expect(s2.currentProfileId, 1);
+      expect(s2.hasAnyUnresolvedQuarantine, isFalse);
+      expect(s2.corruptionCache!.any((i) => i.base == 'workouts'), isFalse);
+
+      await s2.addWorkout(workout(s2.exercises.first.id));
+      expect(await file('workouts.json').exists(), isTrue);
+      expect(
+        await file('workouts.json.recovery-pending.json').exists(),
+        isFalse,
+      );
+    });
+
+    test('valid pending + bad UTF-8 main: store грузит pending, probe '
+        'создаёт копию; mainQuarantined=true', () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      final original = await file('workouts.json').readAsBytes();
+      await file('workouts.json.recovery-pending.json').writeAsBytes(original);
+      await writeBad('workouts.json');
+
+      final s2 = await bootstrap();
+      expect(s2.workouts, hasLength(1));
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+      final info = infoFor(s2, 'workouts');
+      expect(info.hasPending, isTrue);
+      expect(info.wasQuarantined, isTrue);
+      expect(info.mainQuarantined, isTrue);
+
+      await s2.addWorkout(workout(exId, date: '2026-09-20'));
+      expect(await file('workouts.json').readAsBytes(), badBytes);
+      expect(
+        await file('workouts.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+
+      await s2.dismissQuarantine('workouts');
+      final saved = jsonDecode(await file('workouts.json').readAsString())
+          as List;
+      expect(saved, hasLength(2));
+      final preMain = tempDir.listSync().whereType<File>().where((f) {
+        final n = f.path.split(RegExp(r'[\\/]')).last;
+        return n.startsWith('workouts.pre-dismiss-') &&
+            n.endsWith('-main.json');
+      }).toList();
+      expect(preMain, hasLength(1));
+      expect(await preMain.single.readAsBytes(), badBytes);
+      expect(corruptFiles('workouts'), hasLength(1));
+      final after = infoFor(s2, 'workouts');
+      expect(after.wasQuarantined, isFalse);
+      expect(after.mainQuarantined, isFalse);
+      expect(after.hasPending, isFalse);
+      expect(after.corruptFiles, hasLength(1));
+    });
+
+    test('hasAnyUnresolvedQuarantine: false на свежем store', () async {
+      final store = await bootstrap();
+      expect(store.hasAnyUnresolvedQuarantine, isFalse);
+      expect(store.hasAnyPendingRecovery, isFalse);
+    });
+
+    test('hasAnyUnresolvedQuarantine: true для UTF-8; false после снятия '
+        'и при исторической копии с валидным main', () async {
+      final s1 = await bootstrap();
+      await s1.addWorkout(workout(s1.exercises.first.id));
+      await writeBad('workouts.json');
+
+      final s2 = await bootstrap();
+      expect(s2.hasAnyUnresolvedQuarantine, isTrue);
+      await s2.deleteCorruptFile(
+        'workouts',
+        infoFor(s2, 'workouts').corruptFiles.single.file,
+      );
+      expect(s2.hasAnyUnresolvedQuarantine, isFalse);
+
+      // Историческая копия при валидном main.
+      await file('workouts.corrupt-2026-01-01T00-00-00.json')
+          .writeAsString('OLD');
+      final s3 = await bootstrap();
+      expect(s3.hasAnyUnresolvedQuarantine, isFalse);
+      final hist = infoFor(s3, 'workouts');
+      expect(hist.wasQuarantined, isFalse);
+      expect(hist.mainQuarantined, isFalse);
+      expect(hist.corruptFiles, hasLength(1));
+    });
+
+    test('hasAnyUnresolvedQuarantine: legacy-сирота true', () async {
+      await file('workouts.corrupt-2026-01-01T00-00-00.json')
+          .writeAsString('not json');
+      final store = await bootstrap();
+      expect(store.hasAnyUnresolvedQuarantine, isTrue);
+      expect(store.hasAnyPendingRecovery, isFalse);
+    });
+
+    test('hasAnyUnresolvedQuarantine: pending true, после dismiss false',
+        () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      await file('workouts.json.recovery-pending.json')
+          .writeAsBytes(await file('workouts.json').readAsBytes());
+      await writeBad('workouts.json');
+
+      final s2 = await bootstrap();
+      expect(s2.hasAnyUnresolvedQuarantine, isTrue);
+      expect(s2.hasAnyPendingRecovery, isTrue);
+      await s2.dismissQuarantine('workouts');
+      expect(s2.hasAnyUnresolvedQuarantine, isFalse);
+      expect(s2.hasAnyPendingRecovery, isFalse);
+    });
+
+    test('hasAnyUnresolvedQuarantine: false после успешного applyRecovery',
+        () async {
+      final s1 = await bootstrap();
+      expect(s1.hasAnyUnresolvedQuarantine, isFalse);
+      final copy = File(
+        '${tempDir.path}/workouts.corrupt-2026-01-01T10-00-00.json',
+      );
+      await copy.writeAsString(
+        '[{"id":1,"profileId":1,"date":"2026-09-19","exerciseId":1,'
+        '"sets":3,"reps":10,"weight":50.0}]',
+      );
+
+      final s2 = await bootstrap();
+      expect(s2.hasAnyUnresolvedQuarantine, isTrue);
+      final attempt = await s2.tryRecoverCorrupt('workouts', copy);
+      expect(attempt.success, isTrue);
+      final result =
+          await s2.applyRecovery('workouts', copy, attempt.recovered);
+      expect(result.success, isTrue);
+      expect(s2.hasAnyUnresolvedQuarantine, isFalse);
+      expect(s2.workouts, hasLength(1));
+    });
+
+    test('reference legacy + pending через store.dismissQuarantine', () async {
+      final s1 = await bootstrap();
+      final oldProfiles = await file('profiles.json').readAsBytes();
+      await file('profiles.json').delete();
+      await file('profiles.corrupt-2026-01-01T00-00-00.json')
+          .writeAsBytes(oldProfiles);
+      await file('profiles.json.recovery-pending.json')
+          .writeAsString('[{"id":1,"name":"New"}]');
+      expect(s1.profiles, isNotNull);
+
+      final s2 = await bootstrap();
+      expect(s2.profiles.map((p) => p.name).toList(), ['New']);
+      expect(s2.canMutate, isFalse);
+      final info = infoFor(s2, 'profiles');
+      expect(info.hasPending, isTrue);
+      expect(info.wasQuarantined, isTrue);
+      expect(info.mainQuarantined, isTrue);
+      expect(await file('profiles.json').exists(), isFalse);
+
+      await s2.addProfile(ProfileEntry(id: 0, name: 'C'));
+      expect(await file('profiles.json').exists(), isFalse);
+      expect(
+        await file('profiles.json.recovery-pending.json').exists(),
+        isTrue,
+      );
+      expect(corruptFiles('profiles'), hasLength(1));
+
+      await s2.dismissQuarantine('profiles');
+      final main =
+          jsonDecode(await file('profiles.json').readAsString()) as List;
+      expect(main.map((e) => (e as Map)['name']).toList(), ['New', 'C']);
+      expect(
+        await file('profiles.json.recovery-pending.json').exists(),
+        isFalse,
+      );
+      expect(corruptFiles('profiles'), hasLength(1));
+      // main отсутствовал → pre-dismiss main нет, есть снимок pending.
+      final preMain = tempDir.listSync().whereType<File>().where((f) {
+        final n = f.path.split(RegExp(r'[\\/]')).last;
+        return n.startsWith('profiles.pre-dismiss-') &&
+            n.endsWith('-main.json');
+      }).toList();
+      expect(preMain, isEmpty);
+      final prePending = tempDir.listSync().whereType<File>().where((f) {
+        final n = f.path.split(RegExp(r'[\\/]')).last;
+        return n.startsWith('profiles.pre-dismiss-') &&
+            n.endsWith('-pending.json');
+      }).toList();
+      expect(prePending, isNotEmpty);
+
+      await s2.reloadAll();
+      expect(s2.profiles.map((p) => p.name).toList(), ['New', 'C']);
+      expect(s2.canMutate, isTrue);
+      final after = infoFor(s2, 'profiles');
+      expect(after.wasQuarantined, isFalse);
+      expect(after.mainQuarantined, isFalse);
+
+      await s2.deleteCorruptFile('profiles', after.corruptFiles.single.file);
+      await s2.refreshCorruptionInfo();
+      expect(s2.corruptionCache!.any((i) => i.base == 'profiles'), isFalse);
+      expect(corruptFiles('profiles'), isEmpty);
+      expect(
+        tempDir.listSync().whereType<File>().where(
+              (f) => f.path
+                  .split(RegExp(r'[\\/]'))
+                  .last
+                  .startsWith('profiles.resolved-'),
+            ),
+        hasLength(1),
+      );
+    });
+
+    test('reference inactive copy после замены: баннер можно закрыть',
+        () async {
+      final s1 = await bootstrap();
+      expect(s1.profiles, hasLength(1));
+      await file('profiles.corrupt-2026-01-01T00-00-00.json')
+          .writeAsString('OLD');
+      final store = await bootstrap();
+      final info = infoFor(store, 'profiles');
+      expect(info.wasQuarantined, isFalse);
+      expect(info.mainQuarantined, isFalse);
+      expect(info.corruptFiles, hasLength(1));
+
+      await store.deleteCorruptFile('profiles', info.corruptFiles.single.file);
+      await store.refreshCorruptionInfo();
+
+      expect(corruptFiles('profiles'), isEmpty);
+      expect(store.corruptionCache!.any((i) => i.base == 'profiles'), isFalse);
+      expect(
+        tempDir.listSync().whereType<File>().where(
+              (f) => f.path
+                  .split(RegExp(r'[\\/]'))
+                  .last
+                  .startsWith('profiles.resolved-'),
+            ),
+        hasLength(1),
+      );
+    });
+
+    test('ручное удаление main при pending + reloadAll', () async {
+      final s1 = await bootstrap();
+      final exId = s1.exercises.first.id;
+      await s1.addWorkout(workout(exId));
+      await file('workouts.json.recovery-pending.json')
+          .writeAsBytes(await file('workouts.json').readAsBytes());
+      await writeBad('workouts.json');
+
+      final s2 = await bootstrap();
+      expect(s2.workouts, hasLength(1));
+      expect(corruptFiles('workouts'), hasLength(1));
+      await file('workouts.json').delete();
+
+      await s2.reloadAll();
+      expect(s2.workouts, hasLength(1));
+      expect(await file('workouts.json').exists(), isFalse);
+      expect(corruptFiles('workouts'), hasLength(1));
+      final info = infoFor(s2, 'workouts');
+      expect(info.hasPending, isTrue);
+      expect(info.wasQuarantined, isTrue);
+      expect(info.mainQuarantined, isTrue);
+
+      await s2.addWorkout(workout(exId, date: '2026-09-20'));
+      expect(await file('workouts.json').exists(), isFalse);
+
+      await s2.dismissQuarantine('workouts');
+      expect(await file('workouts.json').exists(), isTrue);
+      final after = infoFor(s2, 'workouts');
+      expect(after.wasQuarantined, isFalse);
+      expect(after.mainQuarantined, isFalse);
+      expect(after.corruptFiles, hasLength(1));
+
+      final s3 = await bootstrap();
+      expect(s3.workouts, hasLength(2));
+      expect(infoFor(s3, 'workouts').wasQuarantined, isFalse);
+      await s3.deleteCorruptFile(
+        'workouts',
+        infoFor(s3, 'workouts').corruptFiles.single.file,
+      );
+      await s3.refreshCorruptionInfo();
+      expect(s3.corruptionCache!.any((i) => i.base == 'workouts'), isFalse);
+    });
+
+    test('характеризация: categories-карантин + старый schema → bump '
+        'возможен, дефолты не созданы', () async {
+      final store = await bootstrap(preFiles: {
+        'app_state.json':
+            '[{"id":1,"currentProfileId":1,"schemaVersion":0}]',
+        'profiles.json': '[{"id":1,"name":"A","iconPath":null}]',
+        'categories.json': 'not json',
+        'trainingday.json': '[]',
+        'workouts.json': '[]',
+        'measurements.json': '[]',
+        'settings.json': '[]',
+      });
+
+      expect(store.schemaVersion, AppState.currentSchemaVersion);
+      expect(store.categories, isEmpty);
+      expect(store.exercises, isEmpty);
+      expect(infoFor(store, 'categories').wasQuarantined, isTrue);
+    });
+
+    test('характеризация: profiles-карантин + старый schema → profiles-'
+        'миграция/bump отложены, workout-миграции идут', () async {
+      final store = await bootstrap(preFiles: {
+        'app_state.json':
+            '[{"id":1,"currentProfileId":1,"schemaVersion":0}]',
+        'profiles.json': 'not json',
+        'categories.json': '[{"id":1,"name":"Спина","cardio":0}]',
+        'exercises.json': '[{"id":1,"name":"Жим","categoryId":1}]',
+        'workouts.json': '[{"id":1,"profileId":-1,"date":"2026-09-19",'
+            '"exerciseId":1,"sets":3,"reps":10,"weight":50.0,'
+            '"calories":-5.0,"isExtra":false,"isExec":false,"order":0,'
+            '"targetWeight":0.0,"intensity":0,"duration":0,"comment":""}]',
+        'trainingday.json': '[]',
+        'measurements.json': '[]',
+        'settings.json': '[]',
+      });
+
+      expect(store.profiles, isEmpty);
+      expect(store.schemaVersion, 0);
+      // profiles-миграция не выполнялась: profileId=-1 остался.
+      expect(store.allWorkouts.single.profileId, -1);
+      // workouts полны → order/negative-calories миграции выполнились.
+      expect(store.allWorkouts.single.order, 1);
+      expect(store.allWorkouts.single.calories, 0.0);
+    });
+
+    test('характеризация: settings-карантин + старый schema → profiles/'
+        'workout-миграции идут, bump отложен', () async {
+      final store = await bootstrap(preFiles: {
+        'app_state.json':
+            '[{"id":1,"currentProfileId":1,"schemaVersion":0}]',
+        'profiles.json': '[{"id":1,"name":"A","iconPath":null}]',
+        'categories.json': '[{"id":1,"name":"Спина","cardio":0}]',
+        'exercises.json': '[{"id":1,"name":"Жим","categoryId":1}]',
+        'workouts.json': '[{"id":1,"profileId":-1,"date":"2026-09-19",'
+            '"exerciseId":1,"sets":3,"reps":10,"weight":50.0,'
+            '"calories":-5.0,"isExtra":false,"isExec":false,"order":0,'
+            '"targetWeight":0.0,"intensity":0,"duration":0,"comment":""}]',
+        'trainingday.json': '[]',
+        'measurements.json': '[]',
+        'settings.json': 'not json',
+      });
+
+      expect(store.schemaVersion, 0);
+      // settings входит в `_allComplete` для profiles-миграции → она
+      // отложена, profileId=-1 остался.
+      expect(store.allWorkouts.single.profileId, -1);
+      // workouts полны → order/negative-calories миграции выполнились.
+      expect(store.allWorkouts.single.order, 1);
+      expect(store.allWorkouts.single.calories, 0.0);
     });
   });
 }

@@ -3,7 +3,7 @@ import 'package:drblackfit/data/planned_exercise.dart';
 
 void main() {
   group('PlannedExercise', () {
-    test('fromJson сохраняет comment', () {
+    test('fromJson читает все поддерживаемые поля', () {
       final exerciseMap = <String, dynamic>{
         'id': 0,
         'exerciseId': 123,
@@ -14,7 +14,6 @@ void main() {
         'targetWeight': 80.0,
         'intensity': 75,
         'duration': 120,
-        'comment': 'Примечание к упражнению',
       };
 
       final exercise = PlannedExercise.fromMap(exerciseMap);
@@ -28,8 +27,6 @@ void main() {
       expect(exercise.targetWeight, equals(80.0));
       expect(exercise.intensity, equals(75));
       expect(exercise.duration, equals(120));
-      // PlannedExercise конструктор инициализирует comment на пустую строку по умолчанию
-      expect(exercise.comment, equals(''));
     });
 
     test('fromJson без опциональных полей', () {
@@ -53,7 +50,6 @@ void main() {
       expect(exercise.targetWeight, equals(0.0));
       expect(exercise.intensity, equals(0));
       expect(exercise.duration, equals(0));
-      expect(exercise.comment, equals(''));
     });
 
     test('toMap переводит объект в карту', () {
@@ -138,18 +134,6 @@ void main() {
       expect(exercise.position, equals(0));
     });
 
-    test('edge case: missing comment uses empty string', () {
-      final exerciseMap = <String, dynamic>{
-        'id': 0,
-        'exerciseId': 123,
-        'sets': 4,
-        'reps': 10,
-        'weight': 65.5,
-      };
-
-      final exercise = PlannedExercise.fromMap(exerciseMap);
-      expect(exercise.comment, equals(''));
-    });
   });
 
   group('PlannedExercise.copyWith', () {

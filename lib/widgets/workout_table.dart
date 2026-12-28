@@ -541,6 +541,21 @@ class _WorkoutTableState extends State<WorkoutTable> {
 
   String _exerciseGroupKey(String date, int exerciseId) => '$date|$exerciseId';
 
+  /// Восстанавливает запись после Undo и раскрывает её группу.
+  ///
+  /// `_refreshData` снимает раскрытие, когда в группе осталось < 2 записей.
+  /// После удаления из раскрытой пары группа временно становится одиночной,
+  /// поэтому без повторного раскрытия восстановленная запись осталась бы
+  /// скрытой. Ключ добавляется только после успешного restore; для одиночной
+  /// записи его снимает ближайший `_refreshData` (заголовка у неё нет).
+  Future<void> _restoreWorkout(WorkoutEntry workout) async {
+    await _store.restoreWorkout(workout);
+    if (!mounted) return;
+    _expandedExerciseGroups.add(
+      _exerciseGroupKey(workout.date, workout.exerciseId),
+    );
+  }
+
   void _toggleExerciseGroup(String date, int exerciseId) {
     // Отложенный одиночный тап по карточке не должен «выстрелить» уже после
     // сворачивания: иначе выделение появится у скрытой записи.
@@ -787,7 +802,10 @@ class _WorkoutTableState extends State<WorkoutTable> {
       return const SizedBox.shrink();
     }
 
-    final typo = AppTypography.of(context);
+    final styles = JournalTextStyles(
+      typo: AppTypography.of(context),
+      textTheme: Theme.of(context).textTheme,
+    );
     final colors = AppColors.of(context);
     final colorScheme = Theme.of(context).colorScheme;
 
@@ -795,10 +813,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
       spans.add(
         TextSpan(
           text: '✅ Выполнено ${stats.done} из ${stats.total}',
-          style: TextStyle(
-            color: colors.successText,
-            fontSize: typo.daySubtitle,
-          ),
+          style: TextStyle(color: colors.successText),
         ),
       );
     } else if (stats.done == 0) {
@@ -807,20 +822,14 @@ class _WorkoutTableState extends State<WorkoutTable> {
       spans.add(
         TextSpan(
           text: isCollapsed ? '❌ $countLabel' : countLabel,
-          style: TextStyle(
-            color: colorScheme.onSurface.withAlpha(160),
-            fontSize: typo.daySubtitle,
-          ),
+          style: TextStyle(color: colorScheme.onSurface.withAlpha(160)),
         ),
       );
     } else {
       spans.add(
         TextSpan(
           text: '◐ Выполнено ${stats.done} из ${stats.total}',
-          style: TextStyle(
-            color: colors.warningText,
-            fontSize: typo.daySubtitle,
-          ),
+          style: TextStyle(color: colors.warningText),
         ),
       );
     }
@@ -829,16 +838,14 @@ class _WorkoutTableState extends State<WorkoutTable> {
       spans.add(
         TextSpan(
           text: '  ·  Тоннаж: ${stats.tonnage.toStringAsFixed(0)} кг',
-          style: TextStyle(
-            color: colorScheme.onSurface.withAlpha(140),
-            fontSize: typo.daySubtitle,
-          ),
+          style: TextStyle(color: colorScheme.onSurface.withAlpha(140)),
         ),
       );
     }
 
     return Text.rich(
       TextSpan(children: spans),
+      style: styles.daySubtitle,
       key: ValueKey('workoutDaySummary|${workouts.first.date}'),
     );
   }
@@ -1306,7 +1313,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
     final controller = DeleteController<WorkoutEntry>(
       context: context,
       deleteOne: (w) => _store.deleteWorkout(w.id),
-      restoreOne: _store.restoreWorkout,
+      restoreOne: _restoreWorkout,
       refresh: _refreshData,
       bulkDelete: (items) =>
           _store.bulkDeleteWorkouts(items.map((e) => e.id).toList()),
@@ -1493,11 +1500,13 @@ class _WorkoutTableState extends State<WorkoutTable> {
     );
 
     // Объявлено в начале: используется в spans (diff, статус) и в cardColor.
-    final typo = AppTypography.of(context);
     final colors = AppColors.of(context);
-    final titleStyle = TextStyle(
-      fontSize: typo.entryTitle,
-      fontWeight: FontWeight.normal,
+    final styles = JournalTextStyles(
+      typo: AppTypography.of(context),
+      textTheme: Theme.of(context).textTheme,
+    );
+    final titleStyle = styles.cardTitle.copyWith(
+      color: isSelected ? Theme.of(context).colorScheme.primary : null,
     );
 
     final spans = <TextSpan>[];
@@ -1553,7 +1562,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
         spans.add(
           TextSpan(
             text: ' 🏆',
-            style: TextStyle(fontSize: typo.entryEmphasis),
+            style: styles.entryEmphasis,
           ),
         );
       }
@@ -1563,7 +1572,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
       spans.add(
         TextSpan(
           text: ' (${workout.comment})',
-          style: TextStyle(fontSize: typo.entryDetails, color: Colors.grey),
+          style: styles.entryDetails.copyWith(color: Colors.grey),
         ),
       );
     }
@@ -1666,7 +1675,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
                 children: [
                   TextSpan(
                     text: displayName,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+                    style: TextStyle(fontWeight: styles.cardTitleName.fontWeight),
                   ),
                   if (categoryName.isNotEmpty)
                     TextSpan(text: ' — $categoryName'),
@@ -1680,7 +1689,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
               textScaler: MediaQuery.textScalerOf(context),
               text: TextSpan(
                 style: DefaultTextStyle.of(context).style
-                    .copyWith(fontSize: typo.entryDetails),
+                    .merge(styles.entryDetails),
                 children: spans,
               ),
             ),
@@ -1790,6 +1799,10 @@ class _WorkoutTableState extends State<WorkoutTable> {
     bool expanded,
   ) {
     final typo = AppTypography.of(context);
+    final styles = JournalTextStyles(
+      typo: typo,
+      textTheme: Theme.of(context).textTheme,
+    );
     final colors = AppColors.of(context);
     final colorScheme = Theme.of(context).colorScheme;
     final name = _exerciseIdToName[group.exerciseId] ?? '?';
@@ -1833,10 +1846,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
             ),
             title: Text(
               formatWorkoutGroupTitle(displayName, group.count),
-              style: TextStyle(
-                fontSize: typo.entryTitle,
-                fontWeight: FontWeight.w600,
-              ),
+              style: styles.groupTitle,
             ),
             subtitle: Text.rich(
               TextSpan(
@@ -1860,9 +1870,9 @@ class _WorkoutTableState extends State<WorkoutTable> {
               key: ValueKey(
                 'workoutGroupSummary|${dayGroup.date}|${group.exerciseId}',
               ),
+              style: styles.entryMeta,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: typo.entryMeta),
             ),
             trailing: AnimatedRotation(
               turns: expanded ? 0.5 : 0,
@@ -1964,6 +1974,10 @@ class _WorkoutTableState extends State<WorkoutTable> {
                     final yearKey = yearGroup.year.toString();
                     final isYearExpanded = _expandedYears.contains(yearKey);
                     final typo = AppTypography.of(context);
+                    final styles = JournalTextStyles(
+                      typo: typo,
+                      textTheme: Theme.of(context).textTheme,
+                    );
 
                     return Column(
                       children: [
@@ -1975,10 +1989,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
                           ),
                           title: Text(
                             yearGroup.year.toString(),
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: typo.year,
-                            ),
+                            style: styles.yearTitle,
                           ),
                           onTap: () {
                             setState(() {
@@ -2012,10 +2023,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
                                     ),
                                     title: Text(
                                       '${monthName.toUpperCase()} (${monthGroup.days.length} дн.)',
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        fontSize: typo.month,
-                                      ),
+                                      style: styles.monthTitle,
                                     ),
                                     onTap: () {
                                       setState(() {
@@ -2047,10 +2055,7 @@ class _WorkoutTableState extends State<WorkoutTable> {
                                               ),
                                               title: Text(
                                                 formattedDate,
-                                                style: TextStyle(
-                                                  fontWeight: FontWeight.w500,
-                                                  fontSize: typo.day,
-                                                ),
+                                                style: styles.dayTitle,
                                               ),
                                               subtitle: _buildDaySubtitle(
                                                 dayGroup.items,

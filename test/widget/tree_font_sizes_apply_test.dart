@@ -211,16 +211,82 @@ void main() {
         (text.textSpan! as TextSpan).style!.fontSize!;
   }
 
-  /// `fontSize` у конкретного спана `Text.rich` (подпись дня в журнале).
+  /// `fontSize` первого спана `Text.rich` (подпись дня в журнале).
+  ///
+  /// Корневой `style` `Text.rich` несёт `daySubtitle`, а спан — только цвет,
+  /// поэтому размер берётся слиянием стиля корня и стиля первого спана.
   double firstSpanFontSize(WidgetTester tester, Finder finder) {
-    final span = tester.widget<Text>(finder).textSpan! as TextSpan;
-    return span.children!.first.style!.fontSize!;
+    final text = tester.widget<Text>(finder);
+    final span = text.textSpan! as TextSpan;
+    final merged = (text.style ?? const TextStyle()).merge(
+      span.children!.first.style,
+    );
+    return merged.fontSize!;
   }
 
   /// Карточные данные — сырой `RichText` (его не матчит `find.text`).
   Finder cardRichText(String contains) => find.byWidgetPredicate(
         (w) => w is RichText && w.text.toPlainText().contains(contains),
       );
+
+  /// `RichText`, построенный `Text`/`Text.rich` по finder'у `Text`.
+  RichText richTextOf(WidgetTester tester, Finder textFinder) =>
+      tester.widget<RichText>(
+        find.descendant(of: textFinder, matching: find.byType(RichText)),
+      );
+
+  /// Эффективный стиль спана, чей текст содержит [needle]: сливает стили
+  /// всех предков `TextSpan` (так видит текст движок).
+  TextStyle effectiveStyleFor(RichText rt, String needle) {
+    TextStyle? result;
+    void walk(InlineSpan span, TextStyle inherited) {
+      if (result != null || span is! TextSpan) return;
+      final merged = inherited.merge(span.style);
+      if ((span.text ?? '').contains(needle)) {
+        result = merged;
+        return;
+      }
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        walk(child, merged);
+      }
+    }
+
+    walk(rt.text, const TextStyle());
+    if (result == null) {
+      throw StateError(
+        'TextSpan с needle "$needle" не найден в "${rt.text.toPlainText()}"',
+      );
+    }
+    return result!;
+  }
+
+  /// Эффективный стиль первого спана, удовлетворяющего [test].
+  TextStyle effectiveStyleWhere(
+    RichText rt,
+    bool Function(TextSpan span, TextStyle merged) test,
+    String description,
+  ) {
+    TextStyle? result;
+    void walk(InlineSpan span, TextStyle inherited) {
+      if (result != null || span is! TextSpan) return;
+      final merged = inherited.merge(span.style);
+      if (test(span, merged)) {
+        result = merged;
+        return;
+      }
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        walk(child, merged);
+      }
+    }
+
+    walk(rt.text, const TextStyle());
+    if (result == null) {
+      throw StateError(
+        'Не найден span: $description в "${rt.text.toPlainText()}"',
+      );
+    }
+    return result!;
+  }
 
   /// Раскрывает журнальную группу двух записей «Жим штанги лёжа».
   Future<void> expandJournalGroup(WidgetTester tester) async {
@@ -410,6 +476,215 @@ void main() {
         reason: 'данные упражнения (entryDetails)',
       );
     });
+  });
+
+  // ==================== Журнал: базовые метрики и начертания ====================
+
+  group('журнал: базовые метрики и начертания', () {
+    void expectBase(TextStyle style, TextStyle base, String role) {
+      expect(style.height, base.height, reason: '$role.height');
+      expect(
+        style.letterSpacing,
+        base.letterSpacing,
+        reason: '$role.letterSpacing',
+      );
+      expect(style.wordSpacing, base.wordSpacing, reason: '$role.wordSpacing');
+      expect(style.fontFamily, base.fontFamily, reason: '$role.fontFamily');
+      expect(
+        style.fontFamilyFallback,
+        base.fontFamilyFallback,
+        reason: '$role.fontFamilyFallback',
+      );
+    }
+
+    testWidgets('год/месяц/день/подпись/группа/мета: база и веса', (
+      tester,
+    ) async {
+      await pumpTree(tester, const WorkoutTable(), sizes: custom);
+      await expandJournalGroup(tester);
+      final now = DateTime.now();
+      final context = tester.element(find.byType(WorkoutTable));
+      final textTheme = Theme.of(context).textTheme;
+      final bodyLarge = textTheme.bodyLarge!;
+      final bodyMedium = textTheme.bodyMedium!;
+      final monthUpper = DateFormat('MMMM', 'ru').format(now).toUpperCase();
+      final dayText = DateFormat('dd MMMM yyyy, EEEE', 'ru').format(now);
+
+      // Заголовки уровней: bodyLarge + размер + вес.
+      final year = effectiveStyleFor(
+        richTextOf(tester, find.text(now.year.toString())),
+        now.year.toString(),
+      );
+      expect(year.fontSize, 24, reason: 'год');
+      expect(year.fontWeight, FontWeight.bold);
+      expectBase(year, bodyLarge, 'год');
+
+      final month = effectiveStyleFor(
+        richTextOf(tester, find.textContaining(monthUpper)),
+        monthUpper,
+      );
+      expect(month.fontSize, 22, reason: 'месяц');
+      expect(month.fontWeight, FontWeight.w600);
+      expectBase(month, bodyLarge, 'месяц');
+
+      final day = effectiveStyleFor(
+        richTextOf(tester, find.text(dayText)),
+        dayText,
+      );
+      expect(day.fontSize, 20, reason: 'день');
+      expect(day.fontWeight, FontWeight.w500);
+      expectBase(day, bodyLarge, 'день');
+
+      // Подпись дня: корневой style Text.rich + bodyMedium-база.
+      final daySubtitle = effectiveStyleFor(
+        richTextOf(tester, find.textContaining('Тоннаж')),
+        '✅ Выполнено',
+      );
+      expect(daySubtitle.fontSize, 19, reason: 'подпись дня = day − 1');
+      expect(daySubtitle.fontWeight, bodyMedium.fontWeight);
+      expectBase(daySubtitle, bodyMedium, 'подпись дня');
+
+      // Заголовок группы упражнений: bodyLarge, entryTitle, w600.
+      final groupTitle = effectiveStyleFor(
+        richTextOf(tester, find.text('Жим штанги лёжа · 2 записи')),
+        'Жим штанги лёжа',
+      );
+      expect(groupTitle.fontSize, 26);
+      expect(groupTitle.fontWeight, FontWeight.w600);
+      expectBase(groupTitle, bodyLarge, 'заголовок группы');
+
+      // Сводка группы: bodyMedium, entryMeta, w400.
+      final bench =
+          store.exercises.firstWhere((e) => e.name == 'Жим штанги лёжа');
+      final summary = effectiveStyleFor(
+        richTextOf(
+          tester,
+          find.byKey(
+            ValueKey('workoutGroupSummary|${today()}|${bench.id}'),
+          ),
+        ),
+        '✅ Выполнено',
+      );
+      expect(summary.fontSize, 16, reason: 'мета = entryDetails − 2');
+      expect(summary.fontWeight, bodyMedium.fontWeight);
+      expectBase(summary, bodyMedium, 'сводка группы');
+    });
+
+    testWidgets('карточка: имя bold, категория entryTitle/w400, данные и 🏆', (
+      tester,
+    ) async {
+      await pumpTree(tester, const WorkoutTable(), sizes: custom);
+      await expandJournalGroup(tester);
+      final context = tester.element(find.byType(WorkoutTable));
+      final textTheme = Theme.of(context).textTheme;
+      final bodyLarge = textTheme.bodyLarge!;
+      final bodyMedium = textTheme.bodyMedium!;
+
+      final titleFinder = find.textContaining('Жим штанги лёжа — ').first;
+      final titleRt = richTextOf(tester, titleFinder);
+      final titleText = tester.widget<Text>(titleFinder);
+      final rootSpan = titleText.textSpan! as TextSpan;
+
+      // Корень заголовка: entryTitle, w400, база bodyLarge.
+      expect(rootSpan.style!.fontSize, 26, reason: 'корень: entryTitle');
+      expect(rootSpan.style!.fontWeight, FontWeight.normal);
+      expectBase(rootSpan.style!, bodyLarge, 'корень заголовка');
+
+      // Имя: bold, тот же entryTitle; категория: entryTitle обычным.
+      final name = effectiveStyleFor(titleRt, 'Жим штанги лёжа');
+      expect(name.fontSize, 26);
+      expect(name.fontWeight, FontWeight.bold);
+      expectBase(name, bodyLarge, 'имя');
+
+      final category = effectiveStyleFor(titleRt, 'Тест-категория');
+      expect(category.fontSize, 26, reason: 'категория = entryTitle, не meta');
+      expect(category.fontWeight, FontWeight.normal);
+      expectBase(category, bodyLarge, 'категория');
+
+      // Данные: база bodyMedium, entryDetails.
+      final detailsRt = tester.widget<RichText>(cardRichText('1ПМ').first);
+      final details = detailsRt.text.style!;
+      expect(details.fontSize, 18);
+      expect(details.fontWeight, bodyMedium.fontWeight);
+      expectBase(details, bodyMedium, 'данные');
+
+      // 🏆: entryDetails + 2, база bodyMedium.
+      final recordRt = cardRichText('🏆').first;
+      final record = effectiveStyleFor(
+        tester.widget<RichText>(recordRt),
+        '🏆',
+      );
+      expect(record.fontSize, 20, reason: '🏆 = entryDetails + 2');
+      expect(record.fontWeight, bodyMedium.fontWeight);
+      expectBase(record, bodyMedium, '🏆');
+
+      // Жирный вес «80 кг»: bold поверх entryDetails.
+      final bold = effectiveStyleWhere(
+        tester.widget<RichText>(recordRt),
+        (span, merged) =>
+            merged.fontWeight == FontWeight.bold &&
+            (span.text ?? '').contains('кг'),
+        'жирный вес',
+      );
+      expect(bold.fontSize, 18);
+      expect(bold.fontWeight, FontWeight.bold);
+      expectBase(bold, bodyMedium, 'жирный вес');
+    });
+
+    testWidgets(
+      'выбранная карточка: primary у корня/имени, снятие — onSurface',
+      (tester) async {
+        await pumpTree(tester, const WorkoutTable(), sizes: custom);
+        await expandJournalGroup(tester);
+
+        final context = tester.element(find.byType(WorkoutTable));
+        final colorScheme = Theme.of(context).colorScheme;
+        final titleFinder = find.textContaining('Жим штанги лёжа — ').first;
+
+        TextStyle nameStyle() => effectiveStyleFor(
+          richTextOf(tester, titleFinder),
+          'Жим штанги лёжа',
+        );
+        TextStyle categoryStyle() => effectiveStyleFor(
+          richTextOf(tester, titleFinder),
+          'Тест-категория',
+        );
+
+        // Невыбранная: корень (категория наследует его) и имя — onSurface.
+        expect(categoryStyle().color, colorScheme.onSurface);
+        expect(nameStyle().color, colorScheme.onSurface);
+
+        // Одиночный тап: выделение фиксируется через kCardSingleTapDelayMs.
+        await tester.ensureVisible(titleFinder);
+        await tester.pumpAndSettle();
+        await tester.tap(titleFinder);
+        await tester.pump(
+          const Duration(milliseconds: kCardSingleTapDelayMs + 20),
+        );
+        await tester.pumpAndSettle();
+
+        // Выбранная: primary и у корня заголовка, и у имени.
+        expect(categoryStyle().color, colorScheme.primary);
+        expect(nameStyle().color, colorScheme.primary);
+        expect(nameStyle().fontWeight, FontWeight.bold);
+        expect(categoryStyle().fontWeight, FontWeight.normal);
+        // Цвет задаётся корню, span имени несёт только fontWeight —
+        // иначе он перекрыл бы primary выбранного ListTile.
+        expect(nameStyle().color, isNot(colorScheme.onSurface));
+
+        // Повторный одиночный тап снимает выделение → снова onSurface.
+        await tester.ensureVisible(titleFinder);
+        await tester.pumpAndSettle();
+        await tester.tap(titleFinder);
+        await tester.pump(
+          const Duration(milliseconds: kCardSingleTapDelayMs + 20),
+        );
+        await tester.pumpAndSettle();
+
+        expect(categoryStyle().color, colorScheme.onSurface);
+        expect(nameStyle().color, colorScheme.onSurface);
+      },
+    );
   });
 
   // ==================== Группа 2: дефолты и дельты § 2.4 ====================

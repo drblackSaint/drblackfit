@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../constants.dart';
 import '../data/data_manager.dart';
 import '../data/entity_repository.dart';
+import '../data/storage_write_gate.dart';
 import '../utils/corruption_recovery.dart';
 
 /// Сводка по одному base: сколько файлов карантина, есть ли pending,
@@ -12,15 +13,19 @@ import '../utils/corruption_recovery.dart';
 ///
 /// `corruptFiles` — из `DataManager.listCorruptFiles()` (сортировка по
 /// timestamp). `hasPending` — `<base>.recovery-pending.json` существует.
-/// `wasQuarantined` — `DataManager.wasQuarantined` (файл повреждён в
-/// этом инстансе: main или pending, pending ещё не разрешён).
-/// `mainQuarantined` — `DataManager.mainQuarantined` (повреждён именно
-/// main). `isReferenceTable` — `DataManager.isReferenceTable` (для
-/// `settings` дополнительно `uniqueKeyOf` по `profileId`).
+/// `wasQuarantined` — `DataManager.wasQuarantined` (карантин активен:
+/// main или pending, а также legacy-сирота — main отсутствует, но есть
+/// `.corrupt-*`/pending-corrupt). `mainQuarantined` —
+/// `DataManager.mainQuarantined` (main повреждён **или отсутствует**, но
+/// есть/был его карантин; при валидном pending — если main битый или
+/// отсутствует с corrupt-копией). `isReferenceTable` —
+/// `DataManager.isReferenceTable` (для `settings` дополнительно
+/// `uniqueKeyOf` по `profileId`).
 ///
 /// `corruptFiles.isEmpty && !hasPending && mainQuarantined` — «карантин
-/// без копии»: main битый, копию удалили вручную. Такой base остаётся в
-/// кэше (баннер виден), но в диалоге доступен только read-only блок.
+/// без копии»: main битый/отсутствует, копию удалили вручную. Такой
+/// base остаётся в кэше (баннер виден), но в диалоге доступен только
+/// read-only блок. Условие попадания base в кэш не менялось.
 class CorruptionInfo {
   final String base;
   final List<CorruptFile> corruptFiles;
@@ -116,9 +121,9 @@ class CorruptionMonitor {
 
   /// Пересоздание менеджеров + `_loadAll` + notify. Нужен только
   /// recovery-обёрткам, не `refresh`.
-  final Future<void> Function() reloadAll;
+  final Future<void> Function({StorageLease? lease}) reloadAll;
 
-  final void Function() notifyListeners;
+  final void Function({StorageLease? lease}) notifyListeners;
 
   List<CorruptionInfo>? _cache;
   List<SkippedRecordsInfo> _skipped = const [];
@@ -145,6 +150,21 @@ class CorruptionMonitor {
     return false;
   }
 
+  /// `true`, если хотя бы у одного base есть **неразрешённый** карантин:
+  /// `wasQuarantined` (битый main, pending или legacy-сирота). Read-only,
+  /// синхронный, без I/O — опрашивает менеджеры напрямую, не кэш (он
+  /// может отсутствовать/устареть). Исторические `.corrupt-*` при
+  /// валидном main и `app_state` (не входит в `kCorruptionBases`) дают
+  /// `false`.
+  bool get hasAnyUnresolvedQuarantine {
+    final managers = managersByBase();
+    for (final base in kCorruptionBases) {
+      final m = managers[base];
+      if (m is DataManager && m.wasQuarantined) return true;
+    }
+    return false;
+  }
+
   /// Помечает отчёт об orphan-ссылках показанным. Идемпотентно.
   void acknowledgeOrphanNotice() {
     _notice = null;
@@ -157,7 +177,7 @@ class CorruptionMonitor {
 
   /// Пересобирает кэш по `kCorruptionBases`, инкрементит версию и, если
   /// `notify`, уведомляет слушателей. Версия инкрементится **до** notify.
-  Future<void> refresh({bool notify = true}) async {
+  Future<void> refresh({bool notify = true, StorageLease? lease}) async {
     final result = <CorruptionInfo>[];
     final skipped = <SkippedRecordsInfo>[];
     final managers = managersByBase();
@@ -197,7 +217,7 @@ class CorruptionMonitor {
     _cache = result;
     _skipped = skipped;
     _version++;
-    if (notify) notifyListeners();
+    if (notify) notifyListeners(lease: lease);
   }
 
   /// То же, но без `notifyListeners`. Используется в `init`/`reloadAll`
@@ -211,9 +231,9 @@ class CorruptionMonitor {
   /// смениться, диск — отвалиться. Если дать ошибке выйти, в `_mutate`
   /// она подменит `PendingWriteException` — и UI покажет красную
   /// «Ошибку» на **успешную** запись в pending.
-  Future<void> refreshSilent() async {
+  Future<void> refreshSilent({StorageLease? lease}) async {
     try {
-      await refresh(notify: false);
+      await refresh(notify: false, lease: lease);
     } catch (e, st) {
       debugPrint('CorruptionMonitor.refreshSilent failed: $e\n$st');
     }
@@ -225,17 +245,24 @@ class CorruptionMonitor {
   Future<RecoveryApplyResult> applyRecovery(
     String base,
     File corruptFile,
-    List<dynamic> recovered,
-  ) async {
+    List<dynamic> recovered, {
+    StorageLease? lease,
+  }) async {
     final manager = managersByBase()[base];
     if (manager is! DataManager) {
       return RecoveryApplyResult.failure('Неизвестный base: $base');
     }
-    final result = await manager.applyRecovery(corruptFile, recovered);
-    if (result.success) {
-      await reloadAll(); // пересоздаёт менеджеры, notify, silent-refresh
+    final RecoveryApplyResult result;
+    if (lease != null) {
+      result = await manager.applyRecoveryLeased(corruptFile, recovered, lease);
     } else {
-      await refresh();
+      result = await manager.applyRecovery(corruptFile, recovered);
+    }
+    if (result.success) {
+      // пересоздаёт менеджеры, notify, silent-refresh
+      await reloadAll(lease: lease);
+    } else {
+      await refresh(lease: lease);
     }
     return result;
   }
@@ -256,27 +283,42 @@ class CorruptionMonitor {
 
   /// Разрешает карантин для `base`: удаляет pending, перезаписывает
   /// main текущими `_entries`, перезагружает store.
-  Future<void> dismissQuarantine(String base) async {
+  Future<void> dismissQuarantine(
+    String base, {
+    StorageLease? lease,
+  }) async {
     final manager = managersByBase()[base];
     if (manager is! DataManager) return;
-    await manager.dismissQuarantine();
-    await reloadAll();
+    if (lease != null) {
+      await manager.dismissQuarantineLeased(lease);
+    } else {
+      await manager.dismissQuarantine();
+    }
+    await reloadAll(lease: lease);
   }
 
   /// Удаляет один файл карантина и обновляет кэш.
   ///
   /// `base` может быть `<base>.recovery-pending` для pending-corrupt:
   /// нормализуем до менеджера.
-  Future<void> deleteCorruptFile(String base, File f) async {
+  Future<void> deleteCorruptFile(
+    String base,
+    File f, {
+    StorageLease? lease,
+  }) async {
     final normalized = base.endsWith('.recovery-pending')
         ? base.substring(0, base.length - '.recovery-pending'.length)
         : base;
     final manager = managersByBase()[normalized];
     if (manager is! DataManager) return;
     try {
-      await manager.deleteCorruptFile(f);
+      if (lease != null) {
+        await manager.deleteCorruptFileLeased(f, lease);
+      } else {
+        await manager.deleteCorruptFile(f);
+      }
     } finally {
-      await refreshSilent();
+      await refreshSilent(lease: lease);
     }
   }
 }

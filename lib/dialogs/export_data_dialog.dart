@@ -140,6 +140,18 @@ class _ExportDataDialogState extends State<_ExportDataDialog> {
                     '${store.measurementCategories.length} категорий '
                     'измерений.',
                   ),
+                  if (store.hasAnyUnresolvedQuarantine) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Внимание: есть неразрешённый карантин. Экспорт '
+                      'содержит только текущие данные приложения и не '
+                      'заменяет восстановление повреждённых файлов.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                   DropdownButtonFormField<ExportFormat>(
                     initialValue: _format,

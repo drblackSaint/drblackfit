@@ -128,6 +128,11 @@ void main() {
       contains('touches: [_workoutManager]'),
       reason: 'внутренний _mutate обязан объявлять touches',
     );
+    expect(
+      inner,
+      contains('_addWorkoutsBatchLocked('),
+      reason: 'публичный addWorkoutsBatch идёт через приватное ядро',
+    );
 
     for (final outer in const [
       'repeatLastWorkout',
@@ -138,8 +143,8 @@ void main() {
       final body = methodSource(outer);
       expect(
         body,
-        contains('addWorkoutsBatch('),
-        reason: '$outer — известная вложенная пара',
+        contains('_addWorkoutsBatchLocked('),
+        reason: '$outer — известная вложенная пара (helper без _mutate)',
       );
       expect(
         body,
@@ -148,5 +153,12 @@ void main() {
             'который меняет внутренний addWorkoutsBatch',
       );
     }
+
+    // Приватное ядро не берёт gate и не вызывает _mutate.
+    final helper = methodSource('_addWorkoutsBatchLocked');
+    expect(helper, isNot(contains('_mutate')));
+    expect(helper, isNot(contains('_mutateVoid')));
+    expect(helper, isNot(contains('gate.run')));
+    expect(helper, isNot(contains('StorageWriteGate')));
   });
 }

@@ -10,7 +10,7 @@ import '../widgets/dialog_error_banner.dart';
 /// `SkippedRecordsBanner`).
 ///
 /// Показывает по каждому base: сколько записей не удалось разобрать при
-/// загрузке и состояние снимка `<base>.pre-skip-save.json` — путь,
+/// загрузке и состояние снимка `<base>.pre-skip-save-*.json` — путь,
 /// «будет создан при первом сохранении» или «не создан» (попытка уже
 /// была и провалилась). Кнопка «Создать резервную копию» вызывает
 /// `BackupManager.backup()`; ошибка показывается через
@@ -22,9 +22,10 @@ import '../widgets/dialog_error_banner.dart';
 /// миграция/cleanup), которое может произойти после сборки кэша; без
 /// `refreshCorruptionInfo()` путь в диалоге мог бы остаться `null`.
 ///
-/// Снимок `*.pre-skip-save.json` **не входит** в ZIP-бэкап
-/// (`BackupManager._dataFiles` — фиксированный список) — в диалоге об
-/// этом есть предупреждение.
+/// Снимок `*.pre-skip-save-*.json` **входит** в ZIP-бэкап как
+/// recovery-артефакт в пределах бюджета (штатные `_dataFiles` — только
+/// 10 JSON, артефакты добавляются отдельно) — в диалоге об этом есть
+/// предупреждение.
 Future<void> showSkippedRecordsDialog({
   required BuildContext context,
   required AppDataStore store,

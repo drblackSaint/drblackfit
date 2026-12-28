@@ -8,7 +8,10 @@ import 'base_entry.dart';
 import 'package:flutter/foundation.dart';
 
 import 'entity_repository.dart';
+import 'leased_entity_repository.dart';
 import 'repository_exceptions.dart';
+import 'storage_recovery_registry.dart';
+import 'storage_write_gate.dart';
 import '../constants.dart';
 import '../utils/timestamp.dart';
 import '../utils/corruption_recovery.dart';
@@ -74,7 +77,8 @@ class RecoveryApplyResult {
       RecoveryApplyResult._(success: false, error: error);
 }
 
-class DataManager<T extends BaseEntry> implements EntityRepository<T> {
+class DataManager<T extends BaseEntry>
+    implements EntityRepository<T>, LeasedEntityRepository<T> {
   final String fileName;
   final T Function(Map<String, dynamic>) _fromMap;
 
@@ -97,26 +101,31 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// Следующий свободный id. ...
   int _nextId = 1;
 
-  /// Флаг «файл был повреждён в этом инстансе»: с момента `init` до
-  /// явного разрешения (`applyRecovery` / `dismissQuarantine`).
+  /// Флаг «файл находится в карантине»: с момента `init` до явного
+  /// разрешения (`applyRecovery` / `dismissQuarantine`).
   /// Пока `true`, `_saveData` пишет в `<base>.recovery-pending.json`,
-  /// а не в основной файл. Ставится и в pending-ветке (битый pending),
-  /// и в main-ветке (битый main).
+  /// а не в основной файл. Ставится в pending-ветке, в main-ветке
+  /// (битый main) и в legacy-ветке (main отсутствует, но рядом есть
+  /// `.corrupt-*`/pending-corrupt). Восстанавливается на каждом
+  /// `init`/`reloadAll` из состояния диска, а не живёт только до конца
+  /// процесса.
   bool _wasQuarantined = false;
   bool get wasQuarantined => _wasQuarantined;
 
-  /// Флаг «**основной** файл повреждён в этом инстансе». В отличие от
-  /// [wasQuarantined] не ставится для битого pending (там main валиден)
-  /// и сбрасывается при разрешении карантина.
+  /// Флаг «основной файл повреждён или отсутствует, но есть/был его
+  /// карантин». В отличие от [wasQuarantined] не ставится для битого
+  /// pending при валидном main и сбрасывается при разрешении карантина.
   ///
-  /// Для JSON-веток (main остаётся на диске, см. `_quarantine`) флаг
-  /// восстанавливается на каждом старте; для невалидного UTF-8 main
-  /// переименовывается (`_quarantineMainFile`), поэтому флаг живёт
-  /// только до конца процесса.
+  /// Main для невалидного UTF-8 больше не переименовывается: рядом
+  /// создаётся байтовая копия `.corrupt-*` (см. `_quarantineBytes`),
+  /// поэтому флаг восстанавливается на каждом старте/`reloadAll`.
+  /// При валидном pending `_probeMainWhilePending` диагностирует main:
+  /// битый main или отсутствующий main с corrupt-копией тоже даёт
+  /// `mainQuarantined = true`.
   ///
   /// Нужен `deleteCorruptFile`: удаление последней main-копии разрешает
-  /// карантин **только** когда main битый (для битого pending main
-  /// перезаписывать нельзя).
+  /// карантин **только** когда main битый/отсутствует; для битого
+  /// pending main перезаписывать нельзя.
   bool _mainQuarantined = false;
   bool get mainQuarantined => _mainQuarantined;
 
@@ -201,9 +210,110 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// не бросает наружу: он переименовывается в
   /// `<base>.recovery-pending.corrupt-*.json` (см. `_loadData`), а
   /// основной файл грузится как обычно.
+  /// Канонический ключ каталога, вычисленный при `init`, для guard'а
+  /// записи (план 10). Сбрасывается на каждую инициализацию.
+  String? _guardDirKey;
+
+  void _checkLease(StorageLease lease) {
+    if (!identical(lease.gate, StorageWriteGate.shared) || !lease.isActive) {
+      throw StateError(
+        'DataManager<$fileName>: lease неактивен или принадлежит не '
+        'StorageWriteGate.shared',
+      );
+    }
+  }
+
+  /// init/initLeased блокируются только prepared-журналом; cache-барьер
+  /// игнорируется — доверенная перезагрузка обязана уметь пересоздать
+  /// менеджеры.
+  Future<void> _guardInit(Directory directory) async {
+    if (!persistChanges) return;
+    try {
+      final key = await StorageRecoveryRegistry.canonicalize(directory);
+      _guardDirKey = key;
+      if (await StorageRecoveryRegistry.hasPreparedJournal(Directory(key))) {
+        throw const RepositoryIoException(
+          fileName: '.drblackfit_tx',
+          operation: 'transaction-recovery',
+        );
+      }
+    } on RepositoryIoException {
+      rethrow;
+    } catch (e, st) {
+      throw RepositoryIoException(
+        fileName: '.drblackfit_tx',
+        operation: 'transaction-recovery',
+        cause: e,
+        stackTrace: st,
+      );
+    }
+  }
+
+  /// Guard мутирующих хуков: prepared (только объявленный tx-владелец),
+  /// затем cache (только resync-владелец store).
+  Future<void> _guardWrite(StorageLease lease) async {
+    if (!persistChanges) return;
+    try {
+      var key = _guardDirKey;
+      if (key == null) {
+        key = await StorageRecoveryRegistry.canonicalize(_file.parent);
+        _guardDirKey = key;
+      }
+      if (await StorageRecoveryRegistry.hasPreparedJournal(Directory(key))) {
+        if (!StorageRecoveryRegistry.isTransactionOwner(
+          lease,
+          key,
+          fileName,
+        )) {
+          throw const RepositoryIoException(
+            fileName: '.drblackfit_tx',
+            operation: 'transaction-recovery',
+          );
+        }
+      }
+      if (StorageRecoveryRegistry.cacheNeedsResync(key) &&
+          !StorageRecoveryRegistry.isResyncOwner(lease, key)) {
+        throw const RepositoryIoException(
+          fileName: '.drblackfit_tx',
+          operation: 'transaction-recovery',
+        );
+      }
+    } on RepositoryIoException {
+      rethrow;
+    } catch (e, st) {
+      throw RepositoryIoException(
+        fileName: '.drblackfit_tx',
+        operation: 'transaction-recovery',
+        cause: e,
+        stackTrace: st,
+      );
+    }
+  }
+
   @override
   Future<void> init() async {
-    final directory = await directoryProvider();
+    await StorageWriteGate.shared.run((lease) async {
+      final directory = await directoryProvider();
+      await performInit(directory: directory, lease: lease);
+    });
+  }
+
+  @override
+  Future<void> initLeased({
+    required Directory directory,
+    required StorageLease lease,
+  }) async {
+    _checkLease(lease);
+    await performInit(directory: directory, lease: lease);
+  }
+
+  /// Единый хук инициализации для публичного и leased-входа.
+  @protected
+  Future<void> performInit({
+    required Directory directory,
+    required StorageLease lease,
+  }) async {
+    await _guardInit(directory);
     _file = File('${directory.path}/$fileName');
     await _cleanupTempFile();
     await _loadData();
@@ -213,7 +323,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// между writeAsString и rename. Покрывает:
   ///  * `<file>.tmp` — из `_saveData` (main);
   ///  * `<file>.recovery-pending.json.tmp` — из `_saveData` (pending);
-  ///  * `<base>.corrupt-*.json.tmp` — из `_quarantine` (живой шаблон);
+  ///  * `<base>.corrupt-*.json.tmp` — из `_quarantineBytes` (живой шаблон);
   ///  * `<base>.recovery-pending.corrupt-*.json.tmp` — новым кодом не
   ///    создаётся (pending-карантин — `rename`), шаблон оставлен для
   ///    старых установок;
@@ -261,14 +371,21 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// Бросает [RepositoryIoException] (`operation: 'load'`) только при
   /// реальном IO-сбое чтения основного файла: файл есть (`exists()`),
   /// но `readAsBytes()` падает (нет прав, сбой диска). Отсутствие
-  /// файла — пустой список.
+  /// файла — пустой список, но при наличии legacy-доказательств
+  /// (`_hasCorruptEvidenceForLegacy`) — активный карантин: `_entries = []`,
+  /// `_wasQuarantined = true`, `_mainQuarantined = true` (кроме
+  /// `app_state`). Ошибка листинга в legacy-проверке не маскируется как
+  /// свежая установка — бросается [RepositoryIoException].
   ///
-  /// Невалидный UTF-8 в основном файле — не IO-сбой: файл переименовывается
-  /// в `<base>.corrupt-<ts>[_N].json` байт-в-байт (`_quarantineMainFile`,
-  /// через `rename`, без перекодирования), `_entries = []`, а
-  /// `_wasQuarantined = true` (кроме `app_state`) — приложение стартует,
-  /// recovery-UI доступен. Иначе невалидные байты не давали бы
-  /// приложению открыться вовсе.
+  /// Невалидный UTF-8 в основном файле — не IO-сбой: main **остаётся на
+  /// диске** байт-в-байт, рядом атомарно создаётся копия
+  /// `<base>.corrupt-<ts>[_N].json` (`_quarantineBytes`, `List<int>` →
+  /// `writeAsBytes`, без перекодирования), `_entries = []`, а
+  /// `_wasQuarantined = true`, `_mainQuarantined = true` (кроме
+  /// `app_state`) — приложение стартует, recovery-UI доступен, флаги
+  /// восстанавливаются на каждом `init`/`reloadAll`. Если копию создать
+  /// не удалось, main остаётся и флаги всё равно ставятся; следующий
+  /// `init` повторит попытку.
   ///
   /// Нечитаемый pending (read упал, JSON битый или это не список) не
   /// остаётся на диске: он переименовывается байт-в-байт в
@@ -277,12 +394,20 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// грузится main. Иначе следующий `_saveData` молча перезаписал бы
   /// нечитаемый pending и он был бы потерян.
   ///
+  /// Валидный pending приоритетен, но main после его загрузки
+  /// диагностируется `_probeMainWhilePending`: битый main → dedup-копия и
+  /// `_mainQuarantined = true`; main отсутствует с corrupt-копией →
+  /// `_mainQuarantined = true`; main валиден → без изменений; ошибка
+  /// чтения main только логируется (pending работает). `_entries` и
+  /// `_loadedFromFile` при этом остаются из pending.
+  ///
   /// Битый **main** в JSON-ветке (`_decodeOrQuarantine`) не
   /// переименовывается: файл остаётся на диске, а рядом создаётся ровно
-  /// одна копия `<base>.corrupt-*` (дедуп по байтам в `_quarantine`).
-  /// Main нельзя удалить: `_wasQuarantined`/`_mainQuarantined` —
-  /// runtime-флаги, и после рестарта без main `_populateIfNeeded` создал
-  /// бы дефолты вопреки инварианту «при карантине дефолты не создаются».
+  /// одна копия `<base>.corrupt-*` (дедуп по байтам в `_quarantineBytes`).
+  /// Main нельзя удалить: `_wasQuarantined`/`_mainQuarantined` должны
+  /// переживать рестарт, иначе после рестарта без main `_populateIfNeeded`
+  /// создал бы дефолты вопреки инварианту «при карантине дефолты не
+  /// создаются».
   Future<void> _loadData() async {
     _skippedCount = 0;
     _nextId = 1;
@@ -325,8 +450,10 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
               _entries = _parseList(decoded);
               _recomputeNextId();
               // Источник снимка перед «затирающим» сохранением — pending:
-              // main в этой ветке не читается.
+              // main в этой ветке не подменяет записи, но диагностируется
+              // `_probeMainWhilePending` (копия битого main, флаг).
               _loadedFromFile = pending;
+              await _probeMainWhilePending();
               return;
             }
             // Не список — карантиним pending, fallthrough в main.
@@ -356,6 +483,13 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     _loadedFromFile = _file;
     if (!await _file.exists()) {
       _entries = [];
+      // Legacy-сирота: main нет, но рядом остались копии старого карантина
+      // (main-копия или копия потерянного pending). Таблица incomplete:
+      // дефолты не создаются, новые записи идут в pending.
+      if (!_isAppState && await _hasCorruptEvidenceForLegacy()) {
+        _wasQuarantined = true;
+        _mainQuarantined = true;
+      }
       return;
     }
 
@@ -374,21 +508,23 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     try {
       contents = utf8.decode(bytes);
     } on FormatException catch (e, st) {
-      // Невалидный UTF-8: переносим файл байт-в-байт и стартуем пустыми.
-      // Писать копию через String невозможно — байты не декодируются.
-      await _quarantineMainFile(reason: 'utf8 decode failed: $e');
+      // Невалидный UTF-8: main остаётся байт-в-байт, копия пишется из
+      // исходных байт (String/readAsString не используются). Флаги
+      // ставятся независимо от успеха копии.
+      await _quarantineBytes(bytes, reason: 'utf8 decode failed: $e');
       if (!_isAppState) {
         _wasQuarantined = true;
         _mainQuarantined = true;
       }
       debugPrint(
-        'DataManager<$fileName>: utf8 decode failed, main quarantined: $e\n$st',
+        'DataManager<$fileName>: utf8 decode failed, main kept, '
+        'corrupt copy attempted: $e\n$st',
       );
       _entries = [];
       return;
     }
 
-    final jsonList = await _decodeOrQuarantine(contents);
+    final jsonList = await _decodeOrQuarantine(contents, bytes);
     if (jsonList.isEmpty) {
       _entries = [];
       return;
@@ -432,20 +568,24 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   /// Пытается распарсить JSON. При ошибке (битый JSON, пустой файл,
-  /// файл не-список) — создаёт карантинную копию (`_quarantine`, дедуп
-  /// по байтам) и возвращает пустой список.
+  /// файл не-список) — создаёт карантинную копию из **оригинальных**
+  /// байт main (`_quarantineBytes`, дедуп по байтам) и возвращает пустой
+  /// список.
   ///
   /// **Main остаётся на диске** намеренно: `_wasQuarantined` /
-  /// `_mainQuarantined` — runtime-флаги, и если main исчезнет, следующий
-  /// запуск увидит «файла нет», создаст дефолты (`_populateIfNeeded`) и
-  /// нарушит инвариант «при карантине дефолты не создаются». Копия —
-  /// единственная защита от потери данных; оригинал не удаляется
-  /// автоматически.
-  Future<List<dynamic>> _decodeOrQuarantine(String contents) async {
+  /// `_mainQuarantined` должны переживать рестарт, а если main исчезнет,
+  /// следующий запуск увидит «файла нет», создаст дефолты
+  /// (`_populateIfNeeded`) и нарушит инвариант «при карантине дефолты не
+  /// создаются». Копия — единственная защита от потери данных; оригинал
+  /// не удаляется и не переименовывается автоматически.
+  Future<List<dynamic>> _decodeOrQuarantine(
+    String contents,
+    List<int> originalBytes,
+  ) async {
     try {
       final decoded = jsonDecode(_stripBom(contents));
       if (decoded is! List) {
-        await _quarantine(contents, reason: 'not a JSON list');
+        await _quarantineBytes(originalBytes, reason: 'not a JSON list');
         // app_state — спец-режим: pending не используется, флаг не
         // ставим. Следующая _saveAppState перезапишет main.
         if (!_isAppState) {
@@ -456,7 +596,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
       }
       return decoded;
     } catch (e, st) {
-      await _quarantine(contents, reason: '$e');
+      await _quarantineBytes(originalBytes, reason: '$e');
       if (!_isAppState) {
         _wasQuarantined = true;
         _mainQuarantined = true;
@@ -472,21 +612,22 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   static String _stripBom(String contents) =>
       contents.startsWith('\uFEFF') ? contents.substring(1) : contents;
 
-  /// Сохраняет битое содержимое в `<base>.corrupt-<timestamp>.json`
-  /// рядом с основным файлом.
+  /// Сохраняет битые байты в `<base>.corrupt-<timestamp>[_N].json`
+  /// рядом с основным файлом. Main **не** удаляется и не переименовывается:
+  /// `_wasQuarantined`/`_mainQuarantined` восстанавливаются на каждом
+  /// init/reload по main/копиям, а `pre-recovery`/ZIP-бэкап получают
+  /// настоящие байты.
   ///
-  /// **Не удаляет и не переименовывает оригинал.** Main остаётся на
-  /// диске намеренно: `_wasQuarantined`/`_mainQuarantined` — runtime-флаги,
-  /// и при исчезнувшем main следующий запуск создал бы дефолты
-  /// (`_populateIfNeeded`) вопреки инварианту «при карантине дефолты не
-  /// создаются», а журнал чужого профиля выглядел бы потерянным. Плюс
-  /// `pre-recovery`/ZIP-бэкап получают настоящие битые байты.
+  /// **Дедуп по байтам:** если рядом уже есть `<base>.corrupt-*` с теми же
+  /// байтами, новая копия не пишется. Сравнение — `List<int>` через
+  /// `listEquals` (не `readAsString`: в каталоге могут лежать бинарные
+  /// копии). Ошибка листинга/чтения старой копии не мешает попытке
+  /// записи.
   ///
-  /// Копия создаётся **ровно одна на инцидент**: если рядом уже есть
-  /// `<base>.corrupt-*` с теми же байтами, новая не пишется (дедуп по
-  /// байтам — `readAsString` не годится, в каталоге могут лежать
-  /// бинарные копии из UTF-8-ветки). Это устраняет накопление
-  /// идентичных копий на каждом старте, пока карантин не разрешён.
+  /// Копия пишется атомарно: `<target>.tmp` (`writeAsBytes`, flush) →
+  /// `rename(target)`. При любой ошибке — `debugPrint`, best-effort
+  /// удаление temp; исключение не бросается, main остаётся, следующий
+  /// init повторит попытку.
   ///
   /// При совпадении имени (две ошибки в одну секунду) добавляет
   /// суффикс `_1`, `_2`, … — как `BackupManager._createAutoBackup`.
@@ -497,15 +638,14 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// Формат таймстампа `YYYY-MM-DDTHH-MM-SS[_N]` — менять только
   /// вместе с логикой ротации: лексикографическая сортировка должна
   /// совпадать с хронологией (`.` < `_` < цифры).
-  Future<void> _quarantine(
-    String contents, {
+  Future<void> _quarantineBytes(
+    List<int> bytes, {
     required String reason,
     DateTime? timestamp,
   }) async {
     final base = _baseName();
 
     // Дедуп: идентичная копия уже есть — второй раз не пишем.
-    final targetBytes = utf8.encode(contents);
     try {
       await for (final e in _file.parent.list()) {
         if (e is! File) continue;
@@ -514,7 +654,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
           continue;
         }
         try {
-          if (listEquals(await e.readAsBytes(), targetBytes)) {
+          if (listEquals(await e.readAsBytes(), bytes)) {
             debugPrint(
               'DataManager<$fileName>: identical corrupt copy exists: '
               '$name',
@@ -526,7 +666,7 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
         }
       }
     } catch (_) {
-      // Листинг каталога не удался — пишем копию как раньше.
+      // Листинг каталога не удался — пробуем записать копию.
     }
 
     final now = timestamp ?? DateTime.now();
@@ -541,18 +681,31 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     }
     final temp = File('${corruptFile.path}.tmp');
     try {
-      await temp.writeAsString(contents, flush: true);
+      await temp.writeAsBytes(bytes, flush: true);
       await temp.rename(corruptFile.path);
       debugPrint(
-        'DataManager<$fileName>: corrupt file quarantined to '
+        'DataManager<$fileName>: corrupt copy written to '
         '${corruptFile.path} ($reason)',
       );
     } catch (e) {
-      debugPrint(
-        'DataManager<$fileName>: failed to quarantine corrupt file: $e',
-      );
+      debugPrint('DataManager<$fileName>: failed to write corrupt copy: $e');
+      try {
+        await temp.delete();
+      } catch (_) {}
     }
   }
+
+  /// Тонкая обёртка для JSON-ветки и `debugQuarantine`: байты UTF-8
+  /// эквивалентны строке, но копия пишется через `_quarantineBytes`.
+  Future<void> _quarantine(
+    String contents, {
+    required String reason,
+    DateTime? timestamp,
+  }) => _quarantineBytes(
+    utf8.encode(contents),
+    reason: reason,
+    timestamp: timestamp,
+  );
 
   /// Переименовывает [source] в [target]; при сбое `rename` (locked
   /// файл на Windows, права) — `copy` + `delete`.
@@ -613,44 +766,121 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     );
   }
 
-  /// Карантин основного файла, который прочитан, но не декодируется как
-  /// UTF-8. В отличие от `_quarantine`, принимающего `String`, здесь
-  /// делаем `rename` самого файла: байты сохраняются как есть, копия не
-  /// создаётся повторно при каждом следующем старте (main исчезает).
+  /// Legacy-доказательство карантина: main отсутствует, но рядом есть
+  /// `<base>.corrupt-*.json` (main-копия старой версии или текущая) либо
+  /// `<base>.recovery-pending.corrupt-*.json` (копия потерянного pending).
+  /// Вызывается только при отсутствии main и не для `app_state`.
   ///
-  /// Best-effort: при ошибке `rename` (права, занятый файл) main остаётся
-  /// на месте, карантина нет — данные не теряются, но приложение всё
-  /// равно стартует пустым (`_wasQuarantined` уже выставлен вызывающим).
-  /// Ошибка только логируется.
-  Future<void> _quarantineMainFile({required String reason}) async {
-    final ts = formatTimestamp(DateTime.now());
+  /// Отсутствие самого каталога — `false` (копий быть не может, это не
+  /// «неизвестное состояние»). Ошибка листинга существующего каталога
+  /// **не** маскируется как свежая установка: `debugPrint` +
+  /// [RepositoryIoException] (`operation: 'load'`), чтобы init/reload не
+  /// создали дефолты при неизвестном состоянии диска.
+  Future<bool> _hasCorruptEvidenceForLegacy() async {
+    final parent = _file.parent;
     final base = _baseName();
-    var corruptFile = File('${_file.parent.path}/$base.corrupt-$ts.json');
-    var suffix = 1;
-    while (await corruptFile.exists()) {
-      corruptFile = File(
-        '${_file.parent.path}/$base.corrupt-${ts}_$suffix.json',
+    try {
+      if (!await parent.exists()) return false;
+    } catch (e, st) {
+      debugPrint(
+        'DataManager<$fileName>: legacy corrupt evidence check failed '
+        '(exists): $e',
       );
-      suffix++;
+      throw RepositoryIoException(
+        fileName: fileName,
+        operation: 'load',
+        cause: e,
+        stackTrace: st,
+      );
     }
     try {
-      await _file.rename(corruptFile.path);
+      await for (final entity in parent.list()) {
+        if (entity is! File) continue;
+        final name = entity.path.split(RegExp(r'[\\/]')).last;
+        if (!name.endsWith('.json')) continue;
+        if (name.startsWith('$base.corrupt-') ||
+            name.startsWith('$base.recovery-pending.corrupt-')) {
+          return true;
+        }
+      }
+    } catch (e, st) {
       debugPrint(
-        'DataManager<$fileName>: undecodable main quarantined to '
-        '${corruptFile.path} ($reason)',
+        'DataManager<$fileName>: legacy corrupt evidence check failed: $e',
       );
-    } catch (e) {
+      throw RepositoryIoException(
+        fileName: fileName,
+        operation: 'load',
+        cause: e,
+        stackTrace: st,
+      );
+    }
+    return false;
+  }
+
+  /// Диагностирует main после загрузки **валидного** pending.
+  ///
+  /// `_entries`, `_nextId`, `_loadedFromFile` не меняются: источник записей
+  /// — pending. Но main — часть состояния диска, и его порча должна быть
+  /// видна (копия + `mainQuarantined`), иначе backup/UI считали бы main
+  /// валидным или отсутствующим:
+  ///  * main отсутствует + есть corrupt-копия → `_mainQuarantined = true`;
+  ///  * main не читается → `debugPrint`, pending работает,
+  ///    `_mainQuarantined` не выставляется (backup затем fail-closed);
+  ///  * main битый целиком (UTF-8/JSON/не-список) → та же байтовая
+  ///    dedup-копия `_quarantineBytes`, `_mainQuarantined = true`;
+  ///  * main валиден → без изменений. Валидность отдельных записей
+  ///    (`_parseList`) не проверяется, `skippedCount` не меняется.
+  Future<void> _probeMainWhilePending() async {
+    if (!await _file.exists()) {
+      if (await _hasCorruptEvidenceForLegacy()) {
+        _mainQuarantined = true;
+      }
+      return;
+    }
+    List<int> bytes;
+    try {
+      bytes = await _file.readAsBytes();
+    } catch (e, st) {
       debugPrint(
-        'DataManager<$fileName>: failed to quarantine undecodable main: $e',
+        'DataManager<$fileName>: probe main read failed while pending: '
+        '$e\n$st',
+      );
+      return;
+    }
+    String contents;
+    try {
+      contents = utf8.decode(bytes);
+    } catch (e, st) {
+      await _quarantineBytes(bytes, reason: 'main corrupt while pending: $e');
+      _mainQuarantined = true;
+      debugPrint(
+        'DataManager<$fileName>: main corrupt while pending (utf8): $e\n$st',
+      );
+      return;
+    }
+    try {
+      final decoded = jsonDecode(_stripBom(contents));
+      if (decoded is! List) {
+        await _quarantineBytes(
+          bytes,
+          reason: 'main corrupt while pending: not a JSON list',
+        );
+        _mainQuarantined = true;
+      }
+    } catch (e, st) {
+      await _quarantineBytes(bytes, reason: 'main corrupt while pending: $e');
+      _mainQuarantined = true;
+      debugPrint(
+        'DataManager<$fileName>: main corrupt while pending (json): $e\n$st',
       );
     }
   }
 
   /// Basename без директории и `.json`: `workouts.json` → `workouts`.
-  /// Используется для `_quarantine`, `_quarantinePending`, `_cleanupTempFile`
-  /// и публичного `listCorruptFiles`. Regex `[\\/]` — кроссплатформенно
-  /// (`_file.path` строится с `/`, а `Directory.list()` на Windows
-  /// отдаёт `\`).
+  /// Используется для `_quarantineBytes`, `_quarantine`, `_quarantinePending`,
+  /// `_cleanupTempFile` и публичного `listCorruptFiles`. Regex `[\\/]` —
+  /// кроссплатформенно (`_file.path` строится с `/`, а `Directory.list()`
+  /// на Windows отдаёт `\`).
   String _baseName() {
     final name = _file.path.split(RegExp(r'[\\/]')).last;
     return name.endsWith('.json') ? name.substring(0, name.length - 5) : name;
@@ -801,7 +1031,19 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   @override
-  Future<int> addEntry(T entry) async {
+  Future<int> addEntry(T entry) => StorageWriteGate.shared.run(
+    (lease) => performAddEntry(entry, lease),
+  );
+
+  @override
+  Future<int> addEntryLeased(T entry, StorageLease lease) {
+    _checkLease(lease);
+    return performAddEntry(entry, lease);
+  }
+
+  @protected
+  Future<int> performAddEntry(T entry, StorageLease lease) async {
+    await _guardWrite(lease);
     final entriesBefore = List<T>.of(_entries);
     final nextIdBefore = _nextId;
     final newId = _nextId++;
@@ -817,7 +1059,19 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// Не проверяет коллизию id — за окно undo (5 секунд) пользователь
   /// не успеет создать запись, которая займёт тот же id.
   @override
-  Future<void> insertEntry(T entry) async {
+  Future<void> insertEntry(T entry) => StorageWriteGate.shared.run(
+    (lease) => performInsertEntry(entry, lease),
+  );
+
+  @override
+  Future<void> insertEntryLeased(T entry, StorageLease lease) {
+    _checkLease(lease);
+    return performInsertEntry(entry, lease);
+  }
+
+  @protected
+  Future<void> performInsertEntry(T entry, StorageLease lease) async {
+    await _guardWrite(lease);
     final entriesBefore = List<T>.of(_entries);
     final nextIdBefore = _nextId;
     _entries.add(entry);
@@ -839,7 +1093,22 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// потребителя `insertAll`) входные объекты одноразовые (созданы
   /// из `fromRows`), мутация безопасна и совпадает с планом §5.3.
   @override
-  Future<void> insertAll(List<dynamic> entries) async {
+  Future<void> insertAll(List<dynamic> entries) => StorageWriteGate.shared.run(
+    (lease) => performInsertAll(entries, lease),
+  );
+
+  @override
+  Future<void> insertAllLeased(List<dynamic> entries, StorageLease lease) {
+    _checkLease(lease);
+    return performInsertAll(entries, lease);
+  }
+
+  @protected
+  Future<void> performInsertAll(
+    List<dynamic> entries,
+    StorageLease lease,
+  ) async {
+    await _guardWrite(lease);
     if (entries.isEmpty) return;
     // `cast<T>()` — no-op для уже типизированных списков, runtime
     // type check для чужих (упадёт с TypeError, что и нужно).
@@ -895,7 +1164,24 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   @override
-  Future<void> updateEntry(int id, T updatedEntry) async {
+  Future<void> updateEntry(int id, T updatedEntry) =>
+      StorageWriteGate.shared.run(
+        (lease) => performUpdateEntry(id, updatedEntry, lease),
+      );
+
+  @override
+  Future<void> updateEntryLeased(int id, T entry, StorageLease lease) {
+    _checkLease(lease);
+    return performUpdateEntry(id, entry, lease);
+  }
+
+  @protected
+  Future<void> performUpdateEntry(
+    int id,
+    T updatedEntry,
+    StorageLease lease,
+  ) async {
+    await _guardWrite(lease);
     final index = _entries.indexWhere((e) => e.id == id);
     if (index != -1) {
       final entriesBefore = List<T>.of(_entries);
@@ -907,7 +1193,19 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   @override
-  Future<void> deleteEntry(int id) async {
+  Future<void> deleteEntry(int id) => StorageWriteGate.shared.run(
+    (lease) => performDeleteEntry(id, lease),
+  );
+
+  @override
+  Future<void> deleteEntryLeased(int id, StorageLease lease) {
+    _checkLease(lease);
+    return performDeleteEntry(id, lease);
+  }
+
+  @protected
+  Future<void> performDeleteEntry(int id, StorageLease lease) async {
+    await _guardWrite(lease);
     final entriesBefore = List<T>.of(_entries);
     final nextIdBefore = _nextId;
     final before = _entries.length;
@@ -918,7 +1216,22 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   @override
-  Future<List<int>> addAll(List<T> entries) async {
+  Future<List<int>> addAll(List<T> entries) => StorageWriteGate.shared.run(
+    (lease) => performAddAll(entries, lease),
+  );
+
+  @override
+  Future<List<int>> addAllLeased(List<T> entries, StorageLease lease) {
+    _checkLease(lease);
+    return performAddAll(entries, lease);
+  }
+
+  @protected
+  Future<List<int>> performAddAll(
+    List<T> entries,
+    StorageLease lease,
+  ) async {
+    await _guardWrite(lease);
     if (entries.isEmpty) return const [];
     final entriesBefore = List<T>.of(_entries);
     final nextIdBefore = _nextId;
@@ -933,7 +1246,23 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   @override
-  Future<void> updateAll(Map<int, dynamic> entries) async {
+  Future<void> updateAll(Map<int, dynamic> entries) =>
+      StorageWriteGate.shared.run(
+        (lease) => performUpdateAll(entries, lease),
+      );
+
+  @override
+  Future<void> updateAllLeased(Map<int, dynamic> entries, StorageLease lease) {
+    _checkLease(lease);
+    return performUpdateAll(entries, lease);
+  }
+
+  @protected
+  Future<void> performUpdateAll(
+    Map<int, dynamic> entries,
+    StorageLease lease,
+  ) async {
+    await _guardWrite(lease);
     if (entries.isEmpty) return;
     final typedEntries = <int, T>{
       for (final e in entries.entries) e.key: e.value as T,
@@ -952,7 +1281,19 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   }
 
   @override
-  Future<void> deleteAll(List<int> ids) async {
+  Future<void> deleteAll(List<int> ids) => StorageWriteGate.shared.run(
+    (lease) => performDeleteAll(ids, lease),
+  );
+
+  @override
+  Future<void> deleteAllLeased(List<int> ids, StorageLease lease) {
+    _checkLease(lease);
+    return performDeleteAll(ids, lease);
+  }
+
+  @protected
+  Future<void> performDeleteAll(List<int> ids, StorageLease lease) async {
+    await _guardWrite(lease);
     if (ids.isEmpty) return;
     final idSet = ids.toSet();
     final entriesBefore = List<T>.of(_entries);
@@ -1036,14 +1377,27 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// (`<base>.recovery-pending.corrupt-*`) — формат содержимого
   /// одинаковый, `fromMap` один и тот же.
   ///
-  /// Ошибка чтения файла → `RecoveryAttempt.failure`, не бросает.
+  /// Читает **байты** и декодирует UTF-8. Невалидный UTF-8 — не
+  /// «восстановление»: возвращается понятный failure с советом
+  /// «Выгрузить» и восстановить вручную (автоматического binary salvage
+  /// нет). Ошибка чтения файла → `RecoveryAttempt.failure`, не бросает.
+  /// Байты копии не изменяются.
   Future<RecoveryAttempt<T>> tryRecoverCorrupt(File corruptFile) async {
-    String contents;
+    List<int> bytes;
     try {
-      contents = await corruptFile.readAsString();
+      bytes = await corruptFile.readAsBytes();
     } catch (e) {
       debugPrint('DataManager<$fileName>: failed to read corrupt file: $e');
       return RecoveryAttempt<T>.failure('Не удалось прочитать файл: $e');
+    }
+    String contents;
+    try {
+      contents = utf8.decode(bytes);
+    } on FormatException {
+      return RecoveryAttempt<T>.failure(
+        'Файл содержит невалидный UTF-8 и не может быть восстановлен '
+        'автоматически. Используйте «Выгрузить» и восстановите вручную.',
+      );
     }
     return tryRecoverFromString<T>(contents, _fromMap);
   }
@@ -1080,7 +1434,27 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   Future<RecoveryApplyResult> applyRecovery(
     File corruptFile,
     List<dynamic> recoveredRaw,
+  ) => StorageWriteGate.shared.run(
+    (lease) => performApplyRecovery(corruptFile, recoveredRaw, lease),
+  );
+
+  @override
+  Future<RecoveryApplyResult> applyRecoveryLeased(
+    File corruptFile,
+    List<dynamic> recoveredRaw,
+    StorageLease lease,
+  ) {
+    _checkLease(lease);
+    return performApplyRecovery(corruptFile, recoveredRaw, lease);
+  }
+
+  @protected
+  Future<RecoveryApplyResult> performApplyRecovery(
+    File corruptFile,
+    List<dynamic> recoveredRaw,
+    StorageLease lease,
   ) async {
+    await _guardWrite(lease);
     // `recoveredRaw` — `List<dynamic>` по той же причине, что
     // `EntityRepository.insertAll`: `AppDataStore._managerByBase`
     // возвращает `EntityRepository<dynamic>`, и на этапе вызова T
@@ -1368,7 +1742,26 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   /// Данные не удаляются безвозвратно: до перезаписи main снимаются
   /// main/pending/(source), pending убирается в сторону, а при сбое
   /// возвращается. Для `app_state` — обычный save.
-  Future<List<String>> dismissQuarantine({File? source}) async {
+  Future<List<String>> dismissQuarantine({File? source}) =>
+      StorageWriteGate.shared.run(
+        (lease) => performDismissQuarantine(source: source, lease: lease),
+      );
+
+  @override
+  Future<List<String>> dismissQuarantineLeased(
+    StorageLease lease, {
+    File? source,
+  }) {
+    _checkLease(lease);
+    return performDismissQuarantine(source: source, lease: lease);
+  }
+
+  @protected
+  Future<List<String>> performDismissQuarantine({
+    File? source,
+    required StorageLease lease,
+  }) async {
+    await _guardWrite(lease);
     if (!_wasQuarantined) return const [];
 
     final snapshots = await _snapshotBeforeDismiss(source: source);
@@ -1416,11 +1809,28 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
   ///
   /// - последняя main-копия leaf: snapshot → dismiss (если нужно) →
   ///   rename в `.resolved-*` (не delete);
-  /// - последняя main-копия reference: удаление запрещено, копия остаётся;
+  /// - последняя main-копия reference при активном карантине
+  ///   (`_mainQuarantined || _wasQuarantined || _hasPendingRecovery`):
+  ///   удаление запрещено, копия остаётся;
+  /// - последняя main-копия reference при неактивном карантине (main
+  ///   валиден, pending нет): rename в `.resolved-*` (не delete) — выход
+  ///   из баннера после restore/замены без потери байт;
   /// - last leaf с pending: удаление запрещено до разрешения pending;
   /// - остальные копии: snapshot → delete;
   /// - pending-corrupt: snapshot → delete, main не трогается.
-  Future<void> deleteCorruptFile(File f) async {
+  Future<void> deleteCorruptFile(File f) => StorageWriteGate.shared.run(
+    (lease) => performDeleteCorruptFile(f, lease),
+  );
+
+  @override
+  Future<void> deleteCorruptFileLeased(File f, StorageLease lease) {
+    _checkLease(lease);
+    return performDeleteCorruptFile(f, lease);
+  }
+
+  @protected
+  Future<void> performDeleteCorruptFile(File f, StorageLease lease) async {
+    await _guardWrite(lease);
     final name = f.path.split(RegExp(r'[\\/]')).last;
     final isMainCopy = name.startsWith('${_baseName()}.corrupt-');
 
@@ -1434,8 +1844,13 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     }
 
     final remaining = await listCorruptFiles();
+    // Сравниваем basename, а не полный путь: вызывающий может передать
+    // File, собранный с другим разделителем (Windows `\` vs `/`), —
+    // это тот же файл в том же каталоге.
     final hasOtherMain = remaining.any(
-      (c) => !c.isPendingCorrupt && c.file.path != f.path,
+      (c) =>
+          !c.isPendingCorrupt &&
+          c.file.path.split(RegExp(r'[\\/]')).last != name,
     );
 
     if (hasOtherMain) {
@@ -1446,11 +1861,17 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
 
     // Последняя main-копия.
     if (isReferenceTable) {
-      throw RepositoryDeleteRefusedException(
-        fileName: fileName,
-        reason:
-            'последняя копия справочника не удаляется; сначала выгрузите её.',
-      );
+      if (_mainQuarantined || _wasQuarantined || _hasPendingRecovery) {
+        throw RepositoryDeleteRefusedException(
+          fileName: fileName,
+          reason:
+              'последняя копия справочника не удаляется; сначала выгрузите её.',
+        );
+      }
+      // Карантин неактивен (main валиден, pending нет): не удаляем, а
+      // архивируем в `.resolved-*` — баннер можно закрыть без потери байт.
+      await _renameToResolved(f);
+      return;
     }
     if (_hasPendingRecovery) {
       throw RepositoryDeleteRefusedException(
@@ -1460,7 +1881,9 @@ class DataManager<T extends BaseEntry> implements EntityRepository<T> {
     }
 
     if (_mainQuarantined || _wasQuarantined) {
-      await dismissQuarantine(source: f); // снимает snapshot f/main/pending
+      // Приватное ядро напрямую: публичный dismissQuarantine взял бы
+      // gate повторно (StateError).
+      await performDismissQuarantine(source: f, lease: lease);
     }
     await _renameToResolved(f);
   }

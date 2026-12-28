@@ -197,4 +197,154 @@ void main() {
       );
     });
   });
+
+  group('JournalTextStyles', () {
+    const custom = TreeFontSizes(
+      year: 24,
+      month: 22,
+      day: 20,
+      entryTitle: 26,
+      entryDetails: 18,
+    );
+
+    /// Строит [JournalTextStyles] на локализованной теме `MaterialApp`
+    /// (`Theme.of`, а не `ThemeData().textTheme` — у последней нет геометрии
+    /// и цвета M3).
+    Future<({JournalTextStyles styles, TextTheme textTheme})> pumpStyles(
+      WidgetTester tester, {
+      TreeFontSizes sizes = custom,
+    }) async {
+      late JournalTextStyles styles;
+      late TextTheme textTheme;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(fontSizes: sizes),
+          home: Builder(
+            builder: (context) {
+              textTheme = Theme.of(context).textTheme;
+              styles = JournalTextStyles(
+                typo: AppTypography(sizes),
+                textTheme: textTheme,
+              );
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+      return (styles: styles, textTheme: textTheme);
+    }
+
+    testWidgets('кастомные размеры: роли, веса и метрики из темы', (
+      tester,
+    ) async {
+      final captured = await pumpStyles(tester);
+      final s = captured.styles;
+      final t = captured.textTheme;
+      final bodyLarge = t.bodyLarge!;
+      final bodyMedium = t.bodyMedium!;
+
+      // Заголовки уровней — bodyLarge + размер + вес.
+      expect(s.yearTitle.fontSize, 24);
+      expect(s.yearTitle.fontWeight, FontWeight.bold);
+      expect(s.yearTitle.height, bodyLarge.height);
+      expect(s.yearTitle.letterSpacing, bodyLarge.letterSpacing);
+      expect(s.yearTitle.fontFamily, bodyLarge.fontFamily);
+      expect(s.yearTitle.color, bodyLarge.color);
+
+      expect(s.monthTitle.fontSize, 22);
+      expect(s.monthTitle.fontWeight, FontWeight.w600);
+      expect(s.monthTitle.height, bodyLarge.height);
+      expect(s.monthTitle.color, bodyLarge.color);
+
+      expect(s.dayTitle.fontSize, 20);
+      expect(s.dayTitle.fontWeight, FontWeight.w500);
+      expect(s.dayTitle.letterSpacing, bodyLarge.letterSpacing);
+
+      expect(s.groupTitle.fontSize, 26);
+      expect(s.groupTitle.fontWeight, FontWeight.w600);
+      expect(s.groupTitle.height, bodyLarge.height);
+      expect(s.groupTitle.color, bodyLarge.color);
+
+      expect(s.cardTitle.fontSize, 26);
+      expect(s.cardTitle.fontWeight, FontWeight.normal);
+      expect(s.cardTitle.height, bodyLarge.height);
+      expect(s.cardTitle.color, bodyLarge.color);
+
+      expect(s.cardTitleName.fontSize, 26);
+      expect(s.cardTitleName.fontWeight, FontWeight.bold);
+      expect(s.cardTitleName.color, bodyLarge.color);
+
+      // Теловые строки — bodyMedium + размер; вес из bodyMedium (w400).
+      expect(s.daySubtitle.fontSize, 19);
+      expect(s.daySubtitle.fontWeight, bodyMedium.fontWeight);
+      expect(s.daySubtitle.height, bodyMedium.height);
+      expect(s.daySubtitle.letterSpacing, bodyMedium.letterSpacing);
+      expect(s.daySubtitle.fontFamily, bodyMedium.fontFamily);
+      expect(s.daySubtitle.color, bodyMedium.color);
+
+      expect(s.entryDetails.fontSize, 18);
+      expect(s.entryDetails.height, bodyMedium.height);
+      expect(s.entryDetails.color, bodyMedium.color);
+
+      expect(s.entryMeta.fontSize, 16);
+      expect(s.entryMeta.height, bodyMedium.height);
+      expect(s.entryMeta.color, bodyMedium.color);
+
+      expect(s.entryEmphasis.fontSize, 20);
+      expect(s.entryEmphasis.height, bodyMedium.height);
+      expect(s.entryEmphasis.color, bodyMedium.color);
+
+      // Локализованная M3-тема несёт геометрию и цвет: базы не пустые.
+      expect(bodyLarge.height, isNotNull);
+      expect(bodyMedium.height, isNotNull);
+      expect(bodyLarge.color, isNotNull);
+      expect(bodyMedium.color, isNotNull);
+    });
+
+    testWidgets('производные на границах 10/32', (tester) async {
+      final captured = await pumpStyles(tester);
+      final textTheme = captured.textTheme;
+
+      JournalTextStyles of(TreeFontSizes sizes) =>
+          JournalTextStyles(typo: AppTypography(sizes), textTheme: textTheme);
+
+      final dayMax = of(const TreeFontSizes(day: 32));
+      expect(dayMax.daySubtitle.fontSize, 31);
+
+      final detailsMax = of(const TreeFontSizes(entryDetails: 32));
+      expect(detailsMax.entryMeta.fontSize, 30);
+      expect(detailsMax.entryEmphasis.fontSize, 34);
+
+      final titleMin = of(const TreeFontSizes(entryTitle: 10));
+      expect(titleMin.groupTitle.fontSize, 10);
+      expect(titleMin.cardTitle.fontSize, 10);
+      expect(titleMin.cardTitleName.fontSize, 10);
+    });
+
+    test('fallback на пустой TextTheme: размеры/веса есть, метрик нет', () {
+      const styles = JournalTextStyles(
+        typo: AppTypography.standard,
+        textTheme: TextTheme(),
+      );
+      expect(styles.yearTitle.fontSize, 16);
+      expect(styles.yearTitle.fontWeight, FontWeight.bold);
+      expect(styles.yearTitle.height, isNull);
+      expect(styles.monthTitle.fontSize, 14);
+      expect(styles.monthTitle.fontWeight, FontWeight.w600);
+      expect(styles.monthTitle.height, isNull);
+      expect(styles.dayTitle.fontSize, 12);
+      expect(styles.dayTitle.fontWeight, FontWeight.w500);
+      expect(styles.groupTitle.fontSize, 16);
+      expect(styles.groupTitle.fontWeight, FontWeight.w600);
+      expect(styles.cardTitle.fontSize, 16);
+      expect(styles.cardTitle.fontWeight, FontWeight.normal);
+      expect(styles.cardTitleName.fontSize, 16);
+      expect(styles.cardTitleName.fontWeight, FontWeight.bold);
+      expect(styles.daySubtitle.fontSize, 11);
+      expect(styles.daySubtitle.height, isNull);
+      expect(styles.entryDetails.fontSize, 14);
+      expect(styles.entryMeta.fontSize, 12);
+      expect(styles.entryEmphasis.fontSize, 16);
+    });
+  });
 }

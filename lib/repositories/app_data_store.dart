@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../data/base_entry.dart';
 import '../data/data_manager.dart';
 import '../data/exercise_entry.dart';
 import '../data/category_entry.dart';
@@ -21,7 +22,11 @@ import '../constants.dart';
 import 'package:intl/intl.dart';
 
 import '../data/entity_repository.dart';
+import '../data/leased_entity_repository.dart';
 import '../data/repository_exceptions.dart';
+import '../data/storage_recovery_registry.dart';
+import '../data/storage_transaction.dart';
+import '../data/storage_write_gate.dart';
 import '../utils/corruption_recovery.dart';
 import '../utils/iterable_lookup.dart';
 import 'corruption_monitor.dart';
@@ -41,9 +46,19 @@ class AppDataStore extends ChangeNotifier {
   void _initCorruptionMonitor() {
     _corruption = CorruptionMonitor(
       managersByBase: () => _managersByBase,
-      reloadAll: reloadAll,
-      notifyListeners: _notifyListenersSafely,
+      reloadAll: ({StorageLease? lease}) => reloadAll(lease: lease),
+      notifyListeners: ({StorageLease? lease}) =>
+          _notifyListenersSafely(lease: lease),
     );
+  }
+
+  /// Тестовый hook управляемых сбоев init/reload/populate/migrations.
+  @visibleForTesting
+  static Future<void> Function(String point)? debugHook;
+
+  static Future<void> _callHook(String point) async {
+    final hook = debugHook;
+    if (hook != null) await hook(point);
   }
 
   /// Фабрика для тестов: создаёт независимый экземпляр (не singleton)
@@ -67,6 +82,26 @@ class AppDataStore extends ChangeNotifier {
   late EntityRepository<AppState> _appStateManager;
 
   late final CorruptionMonitor _corruption;
+
+  /// Канонический каталог документов (заполняется один раз при первом
+  /// `init`/`_createManagers`). `null` у in-memory `withManagers`.
+  Directory? _docsDir;
+  String? _dirKey;
+
+  /// Кэш store недостоверен: запись запрещена до полной успешной
+  /// загрузки (`init`/`reloadAll`). Для `withManagers` — `false`.
+  bool _needsResync = true;
+
+  /// Явный lease-контекст текущей операции store (стек save/restore).
+  StorageLease? _leaseContext;
+  int _pendingNotifications = 0;
+  StorageLease? _notificationLease;
+
+  /// Канонический каталог документов; `null` для in-memory store.
+  Directory? get storageDirectory => _docsDir;
+
+  /// Нужна ли доверенная перезагрузка (кэш недостоверен / барьер).
+  bool get storageNeedsResync => _needsResync;
 
   /// `base` → менеджер для карантинов/recovery (только `kCorruptionBases`;
   /// `app_state` не входит — у него спец-режим без pending).
@@ -135,6 +170,14 @@ class AppDataStore extends ChangeNotifier {
   /// менеджеры напрямую (кэш может быть устаревшим).
   bool get hasAnyPendingRecovery => _corruption.hasAnyPendingRecovery;
 
+  /// `true`, если хотя бы у одного base есть **неразрешённый** карантин:
+  /// битый main, pending или legacy-сирота (`wasQuarantined`). Read-only,
+  /// синхронный, без I/O — опрашивает менеджеры напрямую, не кэш.
+  /// Исторические `.corrupt-*` при валидном main и `app_state` дают
+  /// `false`. Используется `DataImporter` и диалогом экспорта.
+  bool get hasAnyUnresolvedQuarantine =>
+      _corruption.hasAnyUnresolvedQuarantine;
+
   /// `true`, если можно выполнять mutating-операции, затрагивающие
   /// данные активного профиля: `profiles.json` не в карантине и
   /// активный профиль выбран/загружен.
@@ -143,12 +186,23 @@ class AppDataStore extends ChangeNotifier {
   /// дублируется в `_ensureProfileAvailable`: гонка между `canMutate`
   /// и вызовом метода не должна приводить к записи с невалидным FK.
   bool get canMutate =>
-      !_isQuarantined(_profileManager) && _currentProfileId > 0;
+      !_isQuarantined(_profileManager) &&
+      _currentProfileId > 0 &&
+      !_hasStorageBarrierSync;
 
   /// `true`, если можно менять reference-таблицы (упражнения, категории
   /// упражнений/дней/измерений, профили). Не зависит от
   /// `_currentProfileId`: справочники общие для всех профилей.
-  bool get canMutateReference => true;
+  bool get canMutateReference => !_hasStorageBarrierSync;
+
+  bool get _hasStorageBarrierSync {
+    if (_needsResync) return true;
+    final key = _dirKey;
+    if (key != null && StorageRecoveryRegistry.cacheNeedsResync(key)) {
+      return true;
+    }
+    return false;
+  }
 
   /// Есть ли пользовательское состояние, которое `restore` может
   /// затереть.
@@ -323,24 +377,180 @@ class AppDataStore extends ChangeNotifier {
     _appStateManager = appStateManager;
 
     _managersByBase = _buildManagersByBase();
+    _docsDir = null;
+    _dirKey = null;
+    _needsResync = false;
     _initCorruptionMonitor();
   }
 
-  Future<void> init() async {
-    await _createManagers();
-    await _loadAll();
-    await _populateIfNeeded();
-    await _migrateIfNeeded();
-    await _reportOrphanedReferences();
-    await _refreshCorruptionInfoSilent();
+  /// Единый вход store под lease: устанавливает/восстанавливает
+  /// `_leaseContext` (стек save/restore). Контекст снимается в `finally`
+  /// до закрытия lease gate'ом.
+  Future<T> _withLease<T>(
+    StorageLease lease,
+    Future<T> Function() op,
+  ) async {
+    if (!identical(lease.gate, StorageWriteGate.shared) || !lease.isActive) {
+      throw StateError(
+        'AppDataStore: lease неактивен или принадлежит не shared gate',
+      );
+    }
+    final saved = _leaseContext;
+    _leaseContext = lease;
+    try {
+      return await op();
+    } finally {
+      _leaseContext = saved;
+    }
   }
 
-  Future<void> reloadAll() async {
-    await _createManagers();
-    await _loadAll();
-    await _migrateIfNeeded(force: true); // всегда — после restore
-    await _reportOrphanedReferences();
-    await _refreshCorruptionInfoSilent();
+  /// Берёт один lease на операцию store, если он не передан.
+  Future<T> _serialized<T>(Future<T> Function(StorageLease lease) op) {
+    return StorageWriteGate.shared.run((lease) {
+      return _withLease(lease, () => op(lease));
+    });
+  }
+
+  Future<void> _ensureDocsDir() async {
+    if (_docsDir != null) return;
+    try {
+      // ignore: invalid_use_of_visible_for_testing_member
+      final dir = await DataManager.directoryProvider();
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final key = await StorageRecoveryRegistry.canonicalize(dir);
+      _docsDir = Directory(key);
+      _dirKey = key;
+    } catch (e, st) {
+      throw RepositoryIoException(
+        fileName: '.drblackfit_tx',
+        operation: 'transaction-recovery',
+        cause: e,
+        stackTrace: st,
+      );
+    }
+  }
+
+  Future<void> _guardStorageBarrier() async {
+    if (_needsResync) {
+      throw const RepositoryIoException(
+        fileName: '.drblackfit_tx',
+        operation: 'transaction-recovery',
+      );
+    }
+    final key = _dirKey;
+    if (key != null && StorageRecoveryRegistry.cacheNeedsResync(key)) {
+      throw const RepositoryIoException(
+        fileName: '.drblackfit_tx',
+        operation: 'transaction-recovery',
+      );
+    }
+    final dir = _docsDir;
+    // Для тестовых in-memory double'ов (persistChanges == false) диск не
+    // трогаем: fake-async widget-тесты не должны делать I/O.
+    // ignore: invalid_use_of_visible_for_testing_member
+    if (dir != null && DataManager.persistChanges) {
+      try {
+        if (await StorageRecoveryRegistry.hasPreparedJournal(dir)) {
+          throw const RepositoryIoException(
+            fileName: '.drblackfit_tx',
+            operation: 'transaction-recovery',
+          );
+        }
+      } on RepositoryIoException {
+        rethrow;
+      } catch (e, st) {
+        throw RepositoryIoException(
+          fileName: '.drblackfit_tx',
+          operation: 'transaction-recovery',
+          cause: e,
+          stackTrace: st,
+        );
+      }
+    }
+  }
+
+  Future<void> init() async {
+    await _serialized((lease) => _initLocked(lease));
+  }
+
+  Future<void> _initLocked(StorageLease lease) async {
+    _needsResync = true;
+    try {
+      await _ensureDocsDir();
+      final key = _dirKey;
+      if (key != null) {
+        StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+      }
+      await StorageTransaction.recoverPending(_docsDir!, lease);
+      StorageRecoveryRegistry.registerResyncOwner(lease, _dirKey!);
+      try {
+        await _createManagers(lease);
+        await _callHook('init:after-managers');
+        await _loadAll(lease);
+        await _populateIfNeeded(lease);
+        await _callHook('init:after-populate');
+        await _migrateIfNeeded(lease);
+        await _callHook('init:after-migrations');
+        await _reportOrphanedReferences(lease: lease);
+        await _callHook('init:before-refresh');
+        await _refreshCorruptionInfoSilent(lease: lease);
+      } finally {
+        StorageRecoveryRegistry.clearResyncOwner(lease);
+      }
+      _needsResync = false;
+      StorageRecoveryRegistry.setCacheNeedsResync(_dirKey!, false);
+    } catch (_) {
+      _needsResync = true;
+      final key = _dirKey;
+      if (key != null) {
+        StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> reloadAll({StorageLease? lease}) async {
+    if (lease == null) {
+      return _serialized((l) => _reloadLocked(l));
+    }
+    await _withLease(lease, () => _reloadLocked(lease));
+  }
+
+  Future<void> _reloadLocked(StorageLease lease) async {
+    _needsResync = true;
+    try {
+      await _ensureDocsDir();
+      final key = _dirKey;
+      if (key != null) {
+        StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+      }
+      await StorageTransaction.recoverPending(_docsDir!, lease);
+      StorageRecoveryRegistry.registerResyncOwner(lease, _dirKey!);
+      try {
+        await _createManagers(lease);
+        await _callHook('reload:after-managers');
+        await _loadAll(lease);
+        await _callHook('reload:after-load');
+        await _migrateIfNeeded(lease, force: true); // всегда — после restore
+        await _callHook('reload:after-migrations');
+        await _reportOrphanedReferences(lease: lease);
+        await _callHook('reload:before-refresh');
+        await _refreshCorruptionInfoSilent(lease: lease);
+      } finally {
+        StorageRecoveryRegistry.clearResyncOwner(lease);
+      }
+      _needsResync = false;
+      StorageRecoveryRegistry.setCacheNeedsResync(_dirKey!, false);
+    } catch (_) {
+      _needsResync = true;
+      final key = _dirKey;
+      if (key != null) {
+        StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+      }
+      rethrow;
+    }
   }
 
   /// Прогоняет все миграции схемы и обновляет `schemaVersion`.
@@ -357,7 +567,10 @@ class AppDataStore extends ChangeNotifier {
   ///
   /// `_cleanupOrphanedReferences` в этот метод **не входит** —
   /// это не миграция, а защита от битых ссылок, вызывается отдельно.
-  Future<void> _migrateIfNeeded({bool force = false}) async {
+  Future<void> _migrateIfNeeded(
+    StorageLease lease, {
+    bool force = false,
+  }) async {
     if (_schemaVersion > AppState.currentSchemaVersion) {
       debugPrint(
         'AppDataStore: schemaVersion=$_schemaVersion > '
@@ -378,23 +591,23 @@ class AppDataStore extends ChangeNotifier {
       _measurementManager,
       _settingsManager,
     ])) {
-      await _migrateProfilesIfNeeded();
+      await _migrateProfilesIfNeeded(lease);
     } else {
       complete = false;
     }
     if (await _isIncomplete(_settingsManager)) {
       complete = false;
     } else {
-      await _migrateWorkoutTipsIfNeeded();
+      await _migrateWorkoutTipsIfNeeded(lease);
     }
     if (await _isIncomplete(_workoutManager)) {
       complete = false;
     } else {
-      await _migrateOldOrdersIfNeeded();
-      await _migrateNegativeCaloriesIfNeeded();
+      await _migrateOldOrdersIfNeeded(lease);
+      await _migrateNegativeCaloriesIfNeeded(lease);
     }
     if (complete) {
-      await _bumpSchemaVersion();
+      await _bumpSchemaVersion(lease);
     } else {
       debugPrint(
         'AppDataStore: migrations deferred — incomplete/pre-skip data',
@@ -404,13 +617,13 @@ class AppDataStore extends ChangeNotifier {
 
   /// Устанавливает `schemaVersion = current` и сохраняет `app_state.json`.
   /// Идемпотентно: если уже current — no-op без записи.
-  Future<void> _bumpSchemaVersion() async {
+  Future<void> _bumpSchemaVersion(StorageLease lease) async {
     if (_schemaVersion == AppState.currentSchemaVersion) return;
     _schemaVersion = AppState.currentSchemaVersion;
-    await _saveAppState();
+    await _saveAppState(lease);
   }
 
-  Future<void> _createManagers() async {
+  Future<void> _createManagers(StorageLease lease) async {
     // Reference-таблицы: id используется как FK из других файлов.
     // `applyRecovery` для них не переназначает id (см. Часть 0 плана
     // `Corrupt-fix.md`). `settings` — reference по `profileId`
@@ -421,58 +634,58 @@ class AppDataStore extends ChangeNotifier {
       ExerciseEntry.fromMap,
       isReferenceTable: true,
     );
-    await _exerciseManager.init();
+    await _initManager(_exerciseManager, lease);
     _categoryManager = DataManager<CategoryEntry>(
       kCategoriesFileName,
       CategoryEntry.fromMap,
       isReferenceTable: true,
     );
-    await _categoryManager.init();
+    await _initManager(_categoryManager, lease);
     _trainingDayManager = DataManager<TrainingDayEntry>(
       kTrainingDayFileName,
       TrainingDayEntry.fromMap,
     );
-    await _trainingDayManager.init();
+    await _initManager(_trainingDayManager, lease);
     _workoutManager = DataManager<WorkoutEntry>(
       kWorkoutsFileName,
       WorkoutEntry.fromMap,
     );
-    await _workoutManager.init();
+    await _initManager(_workoutManager, lease);
     _settingsManager = DataManager<SettingsEntry>(
       kSettingsFileName,
       SettingsEntry.fromMap,
       isReferenceTable: true,
       uniqueKeyOf: (s) => s.profileId,
     );
-    await _settingsManager.init();
+    await _initManager(_settingsManager, lease);
     _measurementCategoryManager = DataManager<MeasurementCategoryEntry>(
       kMeasurementCategoriesFileName,
       MeasurementCategoryEntry.fromMap,
       isReferenceTable: true,
     );
-    await _measurementCategoryManager.init();
+    await _initManager(_measurementCategoryManager, lease);
     _measurementManager = DataManager<MeasurementEntry>(
       kMeasurementsFileName,
       MeasurementEntry.fromMap,
     );
-    await _measurementManager.init();
+    await _initManager(_measurementManager, lease);
     _dayCategoryManager = DataManager<DayCategoryEntry>(
       kDayCategoriesFileName,
       DayCategoryEntry.fromMap,
       isReferenceTable: true,
     );
-    await _dayCategoryManager.init();
+    await _initManager(_dayCategoryManager, lease);
     _profileManager = DataManager<ProfileEntry>(
       kProfilesFileName,
       ProfileEntry.fromMap,
       isReferenceTable: true,
     );
-    await _profileManager.init();
+    await _initManager(_profileManager, lease);
     _appStateManager = DataManager<AppState>(
       kAppStateFileName,
       AppState.fromMap,
     );
-    await _appStateManager.init();
+    await _initManager(_appStateManager, lease);
 
     _managersByBase = _buildManagersByBase();
   }
@@ -493,7 +706,116 @@ class AppDataStore extends ChangeNotifier {
     'profiles': _profileManager,
   };
 
-  Future<void> _loadAll() async {
+  Future<void> _initManager(
+    EntityRepository<dynamic> repo,
+    StorageLease lease,
+  ) async {
+    if (repo is LeasedEntityRepository) {
+      await (repo as LeasedEntityRepository<dynamic>).initLeased(
+        directory: _docsDir!,
+        lease: lease,
+      );
+      return;
+    }
+    await repo.init();
+  }
+
+  // ===== Lease-aware helpers: DataManager → leased-методы, fake → старые
+  Future<int> _addEntry(
+    EntityRepository<dynamic> repo,
+    dynamic entry,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).addEntryLeased(
+        entry, lease,
+      );
+    }
+    return repo.addEntry(entry);
+  }
+
+  Future<void> _insertEntry(
+    EntityRepository<dynamic> repo,
+    dynamic entry,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).insertEntryLeased(
+        entry, lease,
+      );
+    }
+    return repo.insertEntry(entry);
+  }
+
+  Future<List<int>> _addAll<T extends BaseEntry>(
+    EntityRepository<dynamic> repo,
+    List<T> entries,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).addAllLeased(
+        entries,
+        lease,
+      );
+    }
+    return repo.addAll(entries);
+  }
+
+
+  Future<void> _updateEntry(
+    EntityRepository<dynamic> repo,
+    int id,
+    dynamic entry,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).updateEntryLeased(
+        id, entry, lease,
+      );
+    }
+    return repo.updateEntry(id, entry);
+  }
+
+  Future<void> _updateAll(
+    EntityRepository<dynamic> repo,
+    Map<int, dynamic> entries,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).updateAllLeased(
+        entries, lease,
+      );
+    }
+    return repo.updateAll(entries);
+  }
+
+  Future<void> _deleteEntry(
+    EntityRepository<dynamic> repo,
+    int id,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).deleteEntryLeased(
+        id, lease,
+      );
+    }
+    return repo.deleteEntry(id);
+  }
+
+  Future<void> _deleteAll(
+    EntityRepository<dynamic> repo,
+    List<int> ids,
+    StorageLease lease,
+  ) {
+    if (repo is LeasedEntityRepository) {
+      return (repo as LeasedEntityRepository<dynamic>).deleteAllLeased(
+        ids, lease,
+      );
+    }
+    return repo.deleteAll(ids);
+  }
+
+  Future<void> _loadAll(StorageLease lease) async {
     _exercises = _exerciseManager.getAllEntries();
     _categories = _categoryManager.getAllEntries();
     _trainingDays = _trainingDayManager.getAllEntries();
@@ -529,10 +851,10 @@ class AppDataStore extends ChangeNotifier {
     _settingsVersion++;
     _profilesVersion++;
 
-    _notifyListenersSafely();
+    _notifyListenersSafely(lease: lease);
   }
 
-  Future<void> _saveAppState() async {
+  Future<void> _saveAppState(StorageLease lease) async {
     final list = _appStateManager.getAllEntries();
     final state = AppState(
       id: 0,
@@ -540,9 +862,9 @@ class AppDataStore extends ChangeNotifier {
       schemaVersion: _schemaVersion,
     );
     if (list.isEmpty) {
-      await _appStateManager.addEntry(state);
+      await _addEntry(_appStateManager, state, lease);
     } else {
-      await _appStateManager.updateEntry(list.first.id, state);
+      await _updateEntry(_appStateManager, list.first.id, state, lease);
     }
   }
 
@@ -607,92 +929,188 @@ class AppDataStore extends ChangeNotifier {
   /// изменить `op`. Забыть его нельзя (компилятор), а неполный список
   /// означает, что pending-переход останется незамеченным.
   Future<T> _mutate<T>({
-    required Future<T> Function() op,
+    required Future<T> Function(StorageLease lease) op,
     required List<EntityRepository> touches,
     bool requireProfile = true,
-  }) async {
-    if (requireProfile) _ensureProfileAvailable();
+  }) {
+    return _serialized((lease) async {
+      await _guardStorageBarrier();
+      if (requireProfile) _ensureProfileAvailable();
 
-    final beforePending = <EntityRepository, bool>{
-      for (final t in touches) t: _hasPending(t),
-    };
+      final beforePending = <EntityRepository, bool>{
+        for (final t in touches) t: _hasPending(t),
+      };
 
-    final T result;
-    try {
-      result = await op();
-    } on StateError {
-      rethrow;
-    } on RepositoryException {
-      rethrow;
-    } catch (e, st) {
-      throw RepositoryUnexpectedException(cause: e, stackTrace: st);
-    }
+      final T result;
+      try {
+        result = await op(lease);
+      } on StateError {
+        rethrow;
+      } on RepositoryException {
+        rethrow;
+      } catch (e, st) {
+        throw RepositoryUnexpectedException(cause: e, stackTrace: st);
+      }
 
-    final newPending = touches
-        .where((t) => !beforePending[t]! && _hasPending(t))
-        .toList();
-    if (newPending.isNotEmpty) {
-      await _refreshCorruptionInfoSilent();
-      _notifyListenersSafely();
-      throw PendingWriteException<T>(
-        result: result,
-        pendingBases: newPending.map(_baseNameOf).toList(),
-      );
-    }
+      final newPending = touches
+          .where((t) => !beforePending[t]! && _hasPending(t))
+          .toList();
+      if (newPending.isNotEmpty) {
+        await _refreshCorruptionInfoSilent(lease: lease);
+        _notifyListenersSafely(lease: lease);
+        throw PendingWriteException<T>(
+          result: result,
+          pendingBases: newPending.map(_baseNameOf).toList(),
+        );
+      }
 
-    return result;
+      return result;
+    });
   }
 
   /// То же, что [_mutate], для методов, возвращающих `void`.
   Future<void> _mutateVoid({
-    required Future<void> Function() op,
+    required Future<void> Function(StorageLease lease) op,
     required List<EntityRepository> touches,
     bool requireProfile = true,
-  }) async {
-    if (requireProfile) _ensureProfileAvailable();
+  }) {
+    return _serialized((lease) async {
+      await _guardStorageBarrier();
+      if (requireProfile) _ensureProfileAvailable();
 
-    final beforePending = <EntityRepository, bool>{
-      for (final t in touches) t: _hasPending(t),
-    };
+      final beforePending = <EntityRepository, bool>{
+        for (final t in touches) t: _hasPending(t),
+      };
 
-    try {
-      await op();
-    } on StateError {
-      rethrow;
-    } on RepositoryException {
-      rethrow;
-    } catch (e, st) {
-      throw RepositoryUnexpectedException(cause: e, stackTrace: st);
-    }
+      try {
+        await op(lease);
+      } on StateError {
+        rethrow;
+      } on RepositoryException {
+        rethrow;
+      } catch (e, st) {
+        throw RepositoryUnexpectedException(cause: e, stackTrace: st);
+      }
 
-    final newPending = touches
-        .where((t) => !beforePending[t]! && _hasPending(t))
-        .toList();
-    if (newPending.isNotEmpty) {
-      await _refreshCorruptionInfoSilent();
-      _notifyListenersSafely();
-      throw PendingWriteExceptionVoid(
-        pendingBases: newPending.map(_baseNameOf).toList(),
-      );
-    }
+      final newPending = touches
+          .where((t) => !beforePending[t]! && _hasPending(t))
+          .toList();
+      if (newPending.isNotEmpty) {
+        await _refreshCorruptionInfoSilent(lease: lease);
+        _notifyListenersSafely(lease: lease);
+        throw PendingWriteExceptionVoid(
+          pendingBases: newPending.map(_baseNameOf).toList(),
+        );
+      }
+    });
   }
 
-  /// Обёртка каскада: снимок записей до `body`, откат при **любом**
-  /// исключении, проброс исходного исключения.
-  ///
-  /// Зачем не `_mutate`: `_mutate` пробрасывает `RepositoryException` как
-  /// есть и откат не делает. Транзакция живёт внутри `op`, поэтому
-  /// pending-detection и `touches` не меняются.
+  /// Durable-ветка журнала доступна только для постоянных `DataManager`
+  /// (persistChanges == true) и канонического `_docsDir`.
+  bool _canUseJournal(List<EntityRepository> writeOrder) {
+    if (_docsDir == null) return false;
+    for (final r in writeOrder) {
+      // ignore: invalid_use_of_visible_for_testing_member
+      if (r is! DataManager || !DataManager.persistChanges) return false;
+    }
+    return true;
+  }
+
+  /// Адаптирует участников-`DataManager` под тот же lease для fallback
+  /// `MultiManagerTransaction`; fake остаются как есть.
+  List<EntityRepository> _adaptForLease(
+    List<EntityRepository> writeOrder,
+    StorageLease lease,
+  ) {
+    return [
+      for (final r in writeOrder)
+        if (r is DataManager)
+          LeasedRepositoryAdapter<BaseEntry>(
+            r as LeasedEntityRepository<BaseEntry>,
+            lease,
+          )
+        else
+          r,
+    ];
+  }
+
+  Future<void> _applyTransactionFailure(
+    Object error,
+    StackTrace stackTrace,
+    StorageLease lease,
+  ) async {
+    if (error is StorageTransactionFailure) {
+      _needsResync = true;
+      final key = _dirKey;
+      if (key != null) StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+      if (error.disposition == StorageTransactionDisposition.rolledBack) {
+        try {
+          await _reloadLocked(lease);
+        } catch (e, st) {
+          debugPrint('AppDataStore: reload after rollback failed: $e\n$st');
+        }
+      }
+      Error.throwWithStackTrace(error.originalError, error.originalStackTrace);
+    }
+    // Ошибка до/без body: обязательно проверить prepared-остаток.
+    var prepared = true;
+    try {
+      prepared = await StorageRecoveryRegistry.hasPreparedJournal(_docsDir!);
+    } catch (_) {
+      prepared = true;
+    }
+    if (prepared) {
+      _needsResync = true;
+      final key = _dirKey;
+      if (key != null) StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+    }
+    Error.throwWithStackTrace(error, stackTrace);
+  }
+
+  /// Обёртка каскада: durable-журнал для постоянных DataManager,
+  /// иначе lease-aware in-memory откат (`MultiManagerTransaction`).
   ///
   /// [writeOrder] — менеджеры в порядке записи; откат идёт в обратном.
-  /// `_currentProfileId` возвращается к снимку: `deleteProfile` успевает
-  /// поменять его до падения `_saveAppState`.
   Future<void> _cascade(
     List<EntityRepository> writeOrder,
-    Future<void> Function() body,
-  ) async {
+    Future<void> Function() body, {
+    required StorageLease lease,
+  }) async {
     final savedProfileId = _currentProfileId;
-    final tx = MultiManagerTransaction(writeOrder)..begin();
+    if (_canUseJournal(writeOrder)) {
+      final fileNames = <String>[
+        for (final r in writeOrder)
+          if (r is DataManager) r.fileName,
+      ];
+      try {
+        await StorageTransaction.run<void>(
+          docsDir: _docsDir!,
+          fileNames: fileNames,
+          lease: lease,
+          body: body,
+        );
+      } catch (e, st) {
+        await _applyTransactionFailure(e, st, lease);
+      }
+      // Успех (или ошибка уже проброшена). Проверить остаток tx-*.
+      var leftover = true;
+      try {
+        leftover = await StorageRecoveryRegistry.hasPreparedJournal(_docsDir!);
+      } catch (_) {
+        leftover = true;
+      }
+      if (leftover) {
+        _needsResync = true;
+        final key = _dirKey;
+        if (key != null) {
+          StorageRecoveryRegistry.setCacheNeedsResync(key, true);
+        }
+      }
+      return;
+    }
+
+    final tx = MultiManagerTransaction(_adaptForLease(writeOrder, lease))
+      ..begin();
     try {
       await body();
     } catch (_) {
@@ -700,13 +1118,13 @@ class AppDataStore extends ChangeNotifier {
       if (changed) {
         try {
           // Кэш/версии — из памяти менеджеров (диск не читается).
-          await _loadAll();
+          await _loadAll(lease);
         } catch (e, st) {
           debugPrint('AppDataStore: reload after rollback failed: $e\n$st');
         }
         if (_currentProfileId != savedProfileId) {
           _currentProfileId = savedProfileId;
-          _notifyListenersSafely();
+          _notifyListenersSafely(lease: lease);
         }
       }
       rethrow;
@@ -716,7 +1134,34 @@ class AppDataStore extends ChangeNotifier {
   /// Уведомляет слушателей, не давая исключению из listener «съесть»
   /// pending-переход в [_mutate]/[_mutateVoid]. Один упавший виджет не
   /// должен отменять уже успешную запись.
-  void _notifyListenersSafely() {
+  ///
+  /// Под активным lease уведомление буферизуется и доставляется
+  /// post-release callback'ом этого lease (вне замка). Без lease —
+  /// напрямую.
+  void _notifyListenersSafely({StorageLease? lease}) {
+    final effective = lease ?? _leaseContext;
+    if (effective != null && effective.isActive) {
+      _pendingNotifications++;
+      if (!identical(_notificationLease, effective)) {
+        _notificationLease = effective;
+        effective.addPostRelease(() {
+          final count = _pendingNotifications;
+          // Сначала обнуляем буфер, затем уведомляем вне замка.
+          _pendingNotifications = 0;
+          if (identical(_notificationLease, effective)) {
+            _notificationLease = null;
+          }
+          for (var i = 0; i < count; i++) {
+            _notifyListenersDirect();
+          }
+        });
+      }
+      return;
+    }
+    _notifyListenersDirect();
+  }
+
+  void _notifyListenersDirect() {
     try {
       notifyListeners();
     } catch (e, st) {
@@ -737,28 +1182,40 @@ class AppDataStore extends ChangeNotifier {
   /// Публичный — для UI (после действий в диалоге) и для внешних вызовов.
   /// В `init`/`reloadAll` используется `_refreshCorruptionInfoSilent`:
   /// там `_loadAll` уже уведомил, второй notify не нужен.
-  Future<void> refreshCorruptionInfo() => _corruption.refresh();
+  Future<void> refreshCorruptionInfo({StorageLease? lease}) async {
+    if (lease == null) {
+      return _serialized((l) async {
+        await _corruption.refresh(lease: l);
+      });
+    }
+    await _withLease(lease, () => _corruption.refresh(lease: lease));
+  }
 
   /// То же, но без `notifyListeners` (H2: никогда не пробрасывает).
   /// Используется в `init`/`reloadAll` и в pending-ветке
   /// `_mutate`/`_mutateVoid` (там notify делает вызывающий).
-  Future<void> _refreshCorruptionInfoSilent() => _corruption.refreshSilent();
+  Future<void> _refreshCorruptionInfoSilent({StorageLease? lease}) =>
+      _corruption.refreshSilent(lease: lease);
 
-  Future<void> _populateIfNeeded() async {
+  Future<void> _populateIfNeeded(StorageLease lease) async {
     bool changed = false;
 
     final categoriesBlocked = await _isIncomplete(_categoryManager);
 
     // --- 1. Категории упражнений ---
     if (_categories.isEmpty && !categoriesBlocked) {
-      await _categoryManager.addAll([
-        for (final name in defaultCategoryNames)
-          CategoryEntry(
-            id: 0,
-            name: name,
-            cardio: defaultCardioCategoryNames.contains(name) ? 1 : 0,
-          ),
-      ]);
+      await _addAll(
+        _categoryManager,
+        [
+          for (final name in defaultCategoryNames)
+            CategoryEntry(
+              id: 0,
+              name: name,
+              cardio: defaultCardioCategoryNames.contains(name) ? 1 : 0,
+            ),
+        ],
+        lease,
+      );
       changed = true;
       _categories = _categoryManager.getAllEntries();
     }
@@ -771,46 +1228,56 @@ class AppDataStore extends ChangeNotifier {
     // --- 3. Упражнения ---
     final exercisesBlocked = await _isIncomplete(_exerciseManager);
     if (_exercises.isEmpty && !exercisesBlocked && !categoriesBlocked) {
-      await _exerciseManager.addAll([
-        for (final name in defaultExerciseNames)
-          ExerciseEntry(
-            id: 0,
-            name: name,
-            categoryId: defaultExerciseCategoryMap[name] != null
-                ? (categoryNameToId[defaultExerciseCategoryMap[name]] ?? 0)
-                : 0,
-          ),
-      ]);
+      await _addAll(
+        _exerciseManager,
+        [
+          for (final name in defaultExerciseNames)
+            ExerciseEntry(
+              id: 0,
+              name: name,
+              categoryId: defaultExerciseCategoryMap[name] != null
+                  ? (categoryNameToId[defaultExerciseCategoryMap[name]] ?? 0)
+                  : 0,
+            ),
+        ],
+        lease,
+      );
       changed = true;
     }
 
     // --- 4. Категории измерений ---
     if (_measurementCategories.isEmpty &&
         !await _isIncomplete(_measurementCategoryManager)) {
-      await _measurementCategoryManager.addAll([
-        for (final name in defaultMeasurementCategoryNames)
-          MeasurementCategoryEntry(id: 0, name: name),
-      ]);
+      await _addAll(
+        _measurementCategoryManager,
+        [
+          for (final name in defaultMeasurementCategoryNames)
+            MeasurementCategoryEntry(id: 0, name: name),
+        ],
+        lease,
+      );
       changed = true;
     }
 
     // --- 5. Профиль по умолчанию ---
     if (_profiles.isEmpty && !await _isIncomplete(_profileManager)) {
-      await _profileManager.addEntry(
+      await _addEntry(
+        _profileManager,
         ProfileEntry(id: 0, name: kDefaultProfileName),
+        lease,
       );
       _profiles = _profileManager.getAllEntries();
       _currentProfileId = _profiles.first.id;
-      await _saveAppState();
+      await _saveAppState(lease);
       changed = true;
     }
 
     if (changed) {
-      await _loadAll();
+      await _loadAll(lease);
     }
   }
 
-  Future<void> _migrateProfilesIfNeeded() async {
+  Future<void> _migrateProfilesIfNeeded(StorageLease lease) async {
     if (_profiles.isEmpty) return;
     final defaultId = _profiles.first.id;
     bool changed = false;
@@ -830,7 +1297,7 @@ class AppDataStore extends ChangeNotifier {
       }
     }
     if (daysToUpdate.isNotEmpty) {
-      await _trainingDayManager.updateAll(daysToUpdate);
+      await _updateAll(_trainingDayManager, daysToUpdate, lease);
       changed = true;
     }
 
@@ -842,7 +1309,7 @@ class AppDataStore extends ChangeNotifier {
       }
     }
     if (workoutsToUpdate.isNotEmpty) {
-      await _workoutManager.updateAll(workoutsToUpdate);
+      await _updateAll(_workoutManager, workoutsToUpdate, lease);
       changed = true;
     }
 
@@ -854,7 +1321,7 @@ class AppDataStore extends ChangeNotifier {
       }
     }
     if (measurementsToUpdate.isNotEmpty) {
-      await _measurementManager.updateAll(measurementsToUpdate);
+      await _updateAll(_measurementManager, measurementsToUpdate, lease);
       changed = true;
     }
 
@@ -866,19 +1333,19 @@ class AppDataStore extends ChangeNotifier {
       }
     }
     if (settingsToUpdate.isNotEmpty) {
-      await _settingsManager.updateAll(settingsToUpdate);
+      await _updateAll(_settingsManager, settingsToUpdate, lease);
       changed = true;
     }
 
     if (changed) {
-      await _loadAll();
+      await _loadAll(lease);
     }
   }
 
   /// Одноразовая миграция: отрицательные `calories` (артефакт старого
   /// расчёта для кардио из тренировочного дня) приводятся к 0.
   /// Идемпотентно: после первого применения — no-op.
-  Future<void> _migrateNegativeCaloriesIfNeeded() async {
+  Future<void> _migrateNegativeCaloriesIfNeeded(StorageLease lease) async {
     final toUpdate = <int, WorkoutEntry>{};
     for (final w in _workoutManager.getAllEntries()) {
       if (w.calories < 0) {
@@ -886,8 +1353,8 @@ class AppDataStore extends ChangeNotifier {
       }
     }
     if (toUpdate.isNotEmpty) {
-      await _workoutManager.updateAll(toUpdate);
-      await _loadAll();
+      await _updateAll(_workoutManager, toUpdate, lease);
+      await _loadAll(lease);
     }
   }
 
@@ -902,7 +1369,7 @@ class AppDataStore extends ChangeNotifier {
   /// профиля и даты, а не только даты. Ранее `_migrateOldOrders`
   /// в `WorkoutTable` группировал только по `date` — это давало
   /// неверные order'ы, если у двух профилей были записи в один день.
-  Future<void> _migrateOldOrdersIfNeeded() async {
+  Future<void> _migrateOldOrdersIfNeeded(StorageLease lease) async {
     final grouped = <String, List<WorkoutEntry>>{};
     for (final w in _workoutManager.getAllEntries()) {
       final key = '${w.profileId}|${w.date}';
@@ -923,8 +1390,8 @@ class AppDataStore extends ChangeNotifier {
     }
 
     if (toUpdate.isEmpty) return;
-    await _workoutManager.updateAll(toUpdate);
-    await _loadAll();
+    await _updateAll(_workoutManager, toUpdate, lease);
+    await _loadAll(lease);
   }
 
   /// Одноразовая миграция для существующих пользователей: если у профиля
@@ -935,7 +1402,7 @@ class AppDataStore extends ChangeNotifier {
   /// Срабатывает только при полной «немоте» флагов: если хотя бы один
   /// уже установлен (например, пользователь уже делал двойной тап),
   /// миграция не трогает настройки.
-  Future<void> _migrateWorkoutTipsIfNeeded() async {
+  Future<void> _migrateWorkoutTipsIfNeeded(StorageLease lease) async {
     final toAdd = <SettingsEntry>[];
     final toUpdate = <int, SettingsEntry>{};
 
@@ -965,9 +1432,11 @@ class AppDataStore extends ChangeNotifier {
     }
 
     if (toAdd.isEmpty && toUpdate.isEmpty) return;
-    if (toAdd.isNotEmpty) await _settingsManager.addAll(toAdd);
-    if (toUpdate.isNotEmpty) await _settingsManager.updateAll(toUpdate);
-    await _loadAll();
+    if (toAdd.isNotEmpty) await _addAll(_settingsManager, toAdd, lease);
+    if (toUpdate.isNotEmpty) {
+      await _updateAll(_settingsManager, toUpdate, lease);
+    }
+    await _loadAll(lease);
   }
 
   // ==================== Обёртки recovery ====================
@@ -977,8 +1446,29 @@ class AppDataStore extends ChangeNotifier {
   Future<RecoveryApplyResult> applyRecovery(
     String base,
     File corruptFile,
-    List<dynamic> recovered,
-  ) => _corruption.applyRecovery(base, corruptFile, recovered);
+    List<dynamic> recovered, {
+    StorageLease? lease,
+  }) async {
+    if (lease == null) {
+      return _serialized(
+        (l) => _corruption.applyRecovery(
+          base,
+          corruptFile,
+          recovered,
+          lease: l,
+        ),
+      );
+    }
+    return _withLease(
+      lease,
+      () => _corruption.applyRecovery(
+        base,
+        corruptFile,
+        recovered,
+        lease: lease,
+      ),
+    );
+  }
 
   /// Пробует восстановить содержимое `corruptFile` для base `base`.
   /// `RecoveryAttempt<dynamic>` ковариантен:
@@ -989,20 +1479,50 @@ class AppDataStore extends ChangeNotifier {
   ) => _corruption.tryRecoverCorrupt(base, corruptFile);
 
   /// Разрешает карантин для `base`.
-  Future<void> dismissQuarantine(String base) =>
-      _corruption.dismissQuarantine(base);
+  Future<void> dismissQuarantine(String base, {StorageLease? lease}) async {
+    if (lease == null) {
+      return _serialized(
+        (l) => _corruption.dismissQuarantine(base, lease: l),
+      );
+    }
+    return _withLease(
+      lease,
+      () => _corruption.dismissQuarantine(base, lease: lease),
+    );
+  }
 
   /// Удаляет один файл карантина и обновляет кэш (silent, H2).
-  Future<void> deleteCorruptFile(String base, File f) =>
-      _corruption.deleteCorruptFile(base, f);
+  Future<void> deleteCorruptFile(
+    String base,
+    File f, {
+    StorageLease? lease,
+  }) async {
+    if (lease == null) {
+      return _serialized(
+        (l) => _corruption.deleteCorruptFile(base, f, lease: l),
+      );
+    }
+    return _withLease(
+      lease,
+      () => _corruption.deleteCorruptFile(base, f, lease: lease),
+    );
+  }
 
-  Future<void> _reportOrphanedReferences() async {
+  Future<void> _reportOrphanedReferences({StorageLease? lease}) async {
+    // `measurements` влияет на `categoryOrphaned` (ссылки на категории
+    // измерений), `measurement_categories`/`day_categories` — на
+    // соответствующие orphan-ссылки. `settings` не входит: он не
+    // участвует в подсчёте orphan-ссылок и его incomplete не делает
+    // счётчики ложными.
     final deferred =
         await _isIncomplete(_exerciseManager) ||
         await _isIncomplete(_workoutManager) ||
         await _isIncomplete(_trainingDayManager) ||
         await _isIncomplete(_categoryManager) ||
-        await _isIncomplete(_profileManager);
+        await _isIncomplete(_profileManager) ||
+        await _isIncomplete(_measurementManager) ||
+        await _isIncomplete(_measurementCategoryManager) ||
+        await _isIncomplete(_dayCategoryManager);
 
     final existingIds = _exercises.map((e) => e.id).toSet();
 
@@ -1071,7 +1591,7 @@ class AppDataStore extends ChangeNotifier {
     if (report.toString() == _lastOrphanNoticeKey) return;
     _lastOrphanNoticeKey = report.toString();
     _corruption.setOrphanNotice(report);
-    _notifyListenersSafely();
+    _notifyListenersSafely(lease: lease);
   }
 
   // ==================== Профили ====================
@@ -1085,8 +1605,8 @@ class AppDataStore extends ChangeNotifier {
   Future<int> addProfile(ProfileEntry entry) => _mutate<int>(
     touches: [_profileManager],
     requireProfile: false,
-    op: () async {
-      final id = await _profileManager.addEntry(entry);
+    op: (lease) async {
+      final id = await _addEntry(_profileManager, entry, lease);
       await refreshProfiles();
       return id;
     },
@@ -1095,8 +1615,8 @@ class AppDataStore extends ChangeNotifier {
   Future<void> updateProfile(int id, ProfileEntry entry) => _mutateVoid(
     touches: [_profileManager],
     requireProfile: false,
-    op: () async {
-      await _profileManager.updateEntry(id, entry);
+    op: (lease) async {
+      await _updateEntry(_profileManager, id, entry, lease);
       await refreshProfiles();
     },
   );
@@ -1108,22 +1628,27 @@ class AppDataStore extends ChangeNotifier {
   /// пользователя, что профили не восстановлены. При ошибке записи
   /// `app_state.json` откатывает `_currentProfileId`, чтобы in-memory
   /// состояние не расходилось с диском.
-  Future<void> switchProfile(int profileId) async {
-    if (_isQuarantined(_profileManager)) {
-      throw const RepositoryQuarantinedException(fileName: kProfilesFileName);
-    }
-    if (!_profiles.any((p) => p.id == profileId)) return;
-    if (profileId == _currentProfileId) return;
+  Future<void> switchProfile(int profileId) {
+    return _serialized((lease) async {
+      await _guardStorageBarrier();
+      if (_isQuarantined(_profileManager)) {
+        throw const RepositoryQuarantinedException(
+          fileName: kProfilesFileName,
+        );
+      }
+      if (!_profiles.any((p) => p.id == profileId)) return;
+      if (profileId == _currentProfileId) return;
 
-    final savedCurrentId = _currentProfileId;
-    _currentProfileId = profileId;
-    try {
-      await _saveAppState();
-    } on RepositoryIoException {
-      _currentProfileId = savedCurrentId;
-      rethrow;
-    }
-    _notifyListenersSafely();
+      final savedCurrentId = _currentProfileId;
+      _currentProfileId = profileId;
+      try {
+        await _saveAppState(lease);
+      } on RepositoryIoException {
+        _currentProfileId = savedCurrentId;
+        rethrow;
+      }
+      _notifyListenersSafely(lease: lease);
+    });
   }
 
   Future<void> deleteProfile(int id) => _mutateVoid(
@@ -1134,7 +1659,7 @@ class AppDataStore extends ChangeNotifier {
       _settingsManager,
       _profileManager,
     ],
-    op: () async {
+    op: (lease) async {
       if (_profiles.length <= 1) {
         throw StateError('Нельзя удалить единственный профиль');
       }
@@ -1161,7 +1686,7 @@ class AppDataStore extends ChangeNotifier {
               .map((d) => d.id)
               .toList();
           if (dayIds.isNotEmpty) {
-            await _trainingDayManager.deleteAll(dayIds);
+            await _deleteAll(_trainingDayManager, dayIds, lease);
           }
 
           final workoutIds = _workouts
@@ -1169,7 +1694,7 @@ class AppDataStore extends ChangeNotifier {
               .map((w) => w.id)
               .toList();
           if (workoutIds.isNotEmpty) {
-            await _workoutManager.deleteAll(workoutIds);
+            await _deleteAll(_workoutManager, workoutIds, lease);
           }
 
           final measurementIds = _measurements
@@ -1177,7 +1702,7 @@ class AppDataStore extends ChangeNotifier {
               .map((m) => m.id)
               .toList();
           if (measurementIds.isNotEmpty) {
-            await _measurementManager.deleteAll(measurementIds);
+            await _deleteAll(_measurementManager, measurementIds, lease);
           }
 
           final settingsIds = _settingsManager
@@ -1186,19 +1711,20 @@ class AppDataStore extends ChangeNotifier {
               .map((s) => s.id)
               .toList();
           if (settingsIds.isNotEmpty) {
-            await _settingsManager.deleteAll(settingsIds);
+            await _deleteAll(_settingsManager, settingsIds, lease);
           }
 
-          await _profileManager.deleteEntry(id);
+          await _deleteEntry(_profileManager, id, lease);
 
           await refreshProfiles();
 
           if (_currentProfileId == id) {
             _currentProfileId = _profiles.first.id;
-            await _saveAppState();
+            await _saveAppState(lease);
           }
-          await _loadAll();
+          await _loadAll(lease);
         },
+        lease: lease,
       );
 
       // Иконка — побочный эффект вне entry-level отката: удаляем
@@ -1263,8 +1789,8 @@ class AppDataStore extends ChangeNotifier {
   Future<int> addExercise(ExerciseEntry entry) => _mutate<int>(
     touches: [_exerciseManager],
     requireProfile: false,
-    op: () async {
-      final id = await _exerciseManager.addEntry(entry);
+    op: (lease) async {
+      final id = await _addEntry(_exerciseManager, entry, lease);
       await refreshExercises();
       return id;
     },
@@ -1273,8 +1799,8 @@ class AppDataStore extends ChangeNotifier {
   Future<void> updateExercise(int id, ExerciseEntry entry) => _mutateVoid(
     touches: [_exerciseManager],
     requireProfile: false,
-    op: () async {
-      await _exerciseManager.updateEntry(id, entry);
+    op: (lease) async {
+      await _updateEntry(_exerciseManager, id, entry, lease);
       await refreshExercises();
     },
   );
@@ -1282,7 +1808,7 @@ class AppDataStore extends ChangeNotifier {
   Future<void> deleteExercise(int id) => _mutateVoid(
     touches: [_exerciseManager, _trainingDayManager, _workoutManager],
     requireProfile: false,
-    op: () async {
+    op: (lease) async {
       await _cascade(
         [_trainingDayManager, _workoutManager, _exerciseManager],
         () async {
@@ -1304,7 +1830,7 @@ class AppDataStore extends ChangeNotifier {
             }
           }
           if (daysToUpdate.isNotEmpty) {
-            await _trainingDayManager.updateAll(daysToUpdate);
+            await _updateAll(_trainingDayManager, daysToUpdate, lease);
           }
 
           // 2. Удаляем записи журнала с этим упражнением.
@@ -1313,17 +1839,18 @@ class AppDataStore extends ChangeNotifier {
               .map((w) => w.id)
               .toList();
           if (workoutIds.isNotEmpty) {
-            await _workoutManager.deleteAll(workoutIds);
+            await _deleteAll(_workoutManager, workoutIds, lease);
           }
 
           // 3. Удаляем само упражнение.
-          await _exerciseManager.deleteEntry(id);
+          await _deleteEntry(_exerciseManager, id, lease);
 
           // 4. Один цикл refresh — 3 уведомления вместо N.
           await refreshExercises();
           await refreshTrainingDays();
           await refreshWorkouts();
         },
+        lease: lease,
       );
     },
   );
@@ -1345,8 +1872,8 @@ class AppDataStore extends ChangeNotifier {
   Future<int> addCategory(CategoryEntry entry) => _mutate<int>(
     touches: [_categoryManager],
     requireProfile: false,
-    op: () async {
-      final id = await _categoryManager.addEntry(entry);
+    op: (lease) async {
+      final id = await _addEntry(_categoryManager, entry, lease);
       await refreshCategories();
       return id;
     },
@@ -1355,8 +1882,8 @@ class AppDataStore extends ChangeNotifier {
   Future<void> updateCategory(int id, CategoryEntry entry) => _mutateVoid(
     touches: [_categoryManager],
     requireProfile: false,
-    op: () async {
-      await _categoryManager.updateEntry(id, entry);
+    op: (lease) async {
+      await _updateEntry(_categoryManager, id, entry, lease);
       await refreshCategories();
     },
   );
@@ -1364,7 +1891,7 @@ class AppDataStore extends ChangeNotifier {
   Future<void> deleteCategory(int id) => _mutateVoid(
     touches: [_categoryManager, _exerciseManager],
     requireProfile: false,
-    op: () async {
+    op: (lease) async {
       await _cascade([_exerciseManager, _categoryManager], () async {
         final toUpdate = <int, ExerciseEntry>{};
         for (final ex in _exercises) {
@@ -1373,12 +1900,12 @@ class AppDataStore extends ChangeNotifier {
           }
         }
         if (toUpdate.isNotEmpty) {
-          await _exerciseManager.updateAll(toUpdate);
+          await _updateAll(_exerciseManager, toUpdate, lease);
         }
-        await _categoryManager.deleteEntry(id);
+        await _deleteEntry(_categoryManager, id, lease);
         await refreshExercises();
         await refreshCategories();
-      });
+      }, lease: lease);
     },
   );
 
@@ -1386,7 +1913,7 @@ class AppDataStore extends ChangeNotifier {
 
   Future<int> addTrainingDay(TrainingDayEntry entry) => _mutate<int>(
     touches: [_trainingDayManager],
-    op: () async {
+    op: (lease) async {
       final withProfile = entry.profileId == -1
           ? TrainingDayEntry(
               id: entry.id,
@@ -1397,7 +1924,7 @@ class AppDataStore extends ChangeNotifier {
               comment: entry.comment,
             )
           : entry;
-      final id = await _trainingDayManager.addEntry(withProfile);
+      final id = await _addEntry(_trainingDayManager, withProfile, lease);
       await refreshTrainingDays();
       return id;
     },
@@ -1405,7 +1932,7 @@ class AppDataStore extends ChangeNotifier {
 
   Future<void> updateTrainingDay(int id, TrainingDayEntry entry) => _mutateVoid(
     touches: [_trainingDayManager],
-    op: () async {
+    op: (lease) async {
       final withProfile = entry.profileId == -1
           ? TrainingDayEntry(
               id: id,
@@ -1416,24 +1943,24 @@ class AppDataStore extends ChangeNotifier {
               comment: entry.comment,
             )
           : entry;
-      await _trainingDayManager.updateEntry(id, withProfile);
+      await _updateEntry(_trainingDayManager, id, withProfile, lease);
       await refreshTrainingDays();
     },
   );
 
   Future<void> deleteTrainingDay(int id) => _mutateVoid(
     touches: [_trainingDayManager],
-    op: () async {
-      await _trainingDayManager.deleteEntry(id);
+    op: (lease) async {
+      await _deleteEntry(_trainingDayManager, id, lease);
       await refreshTrainingDays();
     },
   );
 
   Future<void> bulkDeleteTrainingDays(List<int> ids) => _mutateVoid(
     touches: [_trainingDayManager],
-    op: () async {
+    op: (lease) async {
       if (ids.isEmpty) return;
-      await _trainingDayManager.deleteAll(ids);
+      await _deleteAll(_trainingDayManager, ids, lease);
       await refreshTrainingDays();
     },
   );
@@ -1441,8 +1968,8 @@ class AppDataStore extends ChangeNotifier {
   /// Восстанавливает тренировочный день после Undo, сохраняя его id.
   Future<void> restoreTrainingDay(TrainingDayEntry entry) => _mutateVoid(
     touches: [_trainingDayManager],
-    op: () async {
-      await _trainingDayManager.insertEntry(entry);
+    op: (lease) async {
+      await _insertEntry(_trainingDayManager, entry, lease);
       await refreshTrainingDays();
     },
   );
@@ -1485,7 +2012,7 @@ class AppDataStore extends ChangeNotifier {
     bool onlyIfTargetEmpty = false,
   }) => _mutate<int>(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       final target = targetDate ?? DateTime.now();
       final dateStr = DateFormat('yyyy-MM-dd').format(target);
 
@@ -1540,7 +2067,7 @@ class AppDataStore extends ChangeNotifier {
           ),
         );
       }
-      return await addWorkoutsBatch(entries);
+      return await _addWorkoutsBatchLocked(entries, lease);
     },
   );
 
@@ -1557,7 +2084,7 @@ class AppDataStore extends ChangeNotifier {
     DateTime? targetDate,
   }) => _mutate<int>(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       if (workoutIds.isEmpty) return 0;
 
       final target = targetDate ?? DateTime.now();
@@ -1604,7 +2131,7 @@ class AppDataStore extends ChangeNotifier {
           ),
         );
       }
-      return await addWorkoutsBatch(entries);
+      return await _addWorkoutsBatchLocked(entries, lease);
     },
   );
 
@@ -1620,7 +2147,7 @@ class AppDataStore extends ChangeNotifier {
     required List<DateTime> targetDates,
   }) => _mutate<int>(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       final dates = _uniqueSortedDates(targetDates);
       if (dates.isEmpty) return 0;
 
@@ -1655,7 +2182,7 @@ class AppDataStore extends ChangeNotifier {
           );
         }
       }
-      return await addWorkoutsBatch(entries);
+      return await _addWorkoutsBatchLocked(entries, lease);
     },
   );
 
@@ -1669,7 +2196,7 @@ class AppDataStore extends ChangeNotifier {
     List<DateTime>? targetDates = const [],
   }) => _mutate<int>(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       final dates = _uniqueSortedDates(targetDates ?? const []);
       if (dates.isEmpty) return 0;
 
@@ -1709,7 +2236,7 @@ class AppDataStore extends ChangeNotifier {
           );
         }
       }
-      return await addWorkoutsBatch(entries);
+      return await _addWorkoutsBatchLocked(entries, lease);
     },
   );
 
@@ -1717,7 +2244,7 @@ class AppDataStore extends ChangeNotifier {
 
   Future<int> addWorkout(WorkoutEntry entry) => _mutate<int>(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       final profileId = entry.profileId == -1
           ? _currentProfileId
           : entry.profileId;
@@ -1736,7 +2263,7 @@ class AppDataStore extends ChangeNotifier {
           ? requestedOrder
           : _nextWorkoutOrder(profileId, entry.date);
       final withProfile = entry.copyWith(profileId: profileId, order: order);
-      final id = await _workoutManager.addEntry(withProfile);
+      final id = await _addEntry(_workoutManager, withProfile, lease);
       await refreshWorkouts();
       return id;
     },
@@ -1750,7 +2277,15 @@ class AppDataStore extends ChangeNotifier {
   /// Возвращает количество созданных записей.
   Future<int> addWorkoutsBatch(List<WorkoutEntry> entries) => _mutate<int>(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async => _addWorkoutsBatchLocked(entries, lease),
+  );
+
+  /// Приватное ядро `addWorkoutsBatch` для вызова из уже взятой
+  /// `_mutate`-операции (repeat*): не берёт gate и не вызывает `_mutate`.
+  Future<int> _addWorkoutsBatchLocked(
+    List<WorkoutEntry> entries,
+    StorageLease lease,
+  ) async {
       if (entries.isEmpty) return 0;
 
       final nextOrderCache = <String, int>{};
@@ -1785,11 +2320,10 @@ class AppDataStore extends ChangeNotifier {
         normalized.add(e.copyWith(profileId: profileId, order: order));
       }
 
-      await _workoutManager.addAll(normalized);
+      await _addAll(_workoutManager, normalized, lease);
       await refreshWorkouts();
       return normalized.length;
-    },
-  );
+  }
 
   int _nextWorkoutOrder(int profileId, String date) {
     var maxOrder = 0;
@@ -1814,11 +2348,11 @@ class AppDataStore extends ChangeNotifier {
 
   Future<void> updateWorkout(int id, WorkoutEntry entry) => _mutateVoid(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       final withProfile = entry.profileId == -1
           ? entry.copyWith(id: id, profileId: _currentProfileId)
           : entry;
-      await _workoutManager.updateEntry(id, withProfile);
+      await _updateEntry(_workoutManager, id, withProfile, lease);
       await refreshWorkouts();
     },
   );
@@ -1830,7 +2364,7 @@ class AppDataStore extends ChangeNotifier {
   Future<void> updateWorkoutsBatch(Map<int, WorkoutEntry> entries) =>
       _mutateVoid(
         touches: [_workoutManager],
-        op: () async {
+        op: (lease) async {
           if (entries.isEmpty) return;
 
           final normalized = <int, WorkoutEntry>{};
@@ -1841,15 +2375,15 @@ class AppDataStore extends ChangeNotifier {
                 : w;
           }
 
-          await _workoutManager.updateAll(normalized);
+          await _updateAll(_workoutManager, normalized, lease);
           await refreshWorkouts();
         },
       );
 
   Future<void> deleteWorkout(int id) => _mutateVoid(
     touches: [_workoutManager],
-    op: () async {
-      await _workoutManager.deleteEntry(id);
+    op: (lease) async {
+      await _deleteEntry(_workoutManager, id, lease);
       await refreshWorkouts();
     },
   );
@@ -1858,9 +2392,9 @@ class AppDataStore extends ChangeNotifier {
   /// (одна запись на диск + один notifyListeners).
   Future<void> bulkDeleteWorkouts(List<int> ids) => _mutateVoid(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       if (ids.isEmpty) return;
-      await _workoutManager.deleteAll(ids);
+      await _deleteAll(_workoutManager, ids, lease);
       await refreshWorkouts();
     },
   );
@@ -1872,7 +2406,7 @@ class AppDataStore extends ChangeNotifier {
   /// следующий свободный `order` — уникальность `(profileId, date)` важнее.
   Future<void> restoreWorkout(WorkoutEntry entry) => _mutateVoid(
     touches: [_workoutManager],
-    op: () async {
+    op: (lease) async {
       final profileId = entry.profileId == -1
           ? _currentProfileId
           : entry.profileId;
@@ -1893,7 +2427,7 @@ class AppDataStore extends ChangeNotifier {
           : (entry.profileId == -1
                 ? entry.copyWith(profileId: profileId)
                 : entry);
-      await _workoutManager.insertEntry(restored);
+      await _insertEntry(_workoutManager, restored, lease);
       await refreshWorkouts();
     },
   );
@@ -1915,16 +2449,16 @@ class AppDataStore extends ChangeNotifier {
   /// `dismissWorkoutTips`.
   Future<void> patchSettings(SettingsPatch patch) => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       final base = existing ?? SettingsEntry(id: 0);
       final updated = patch
           .applyTo(base)
           .copyWith(profileId: _currentProfileId);
       if (existing == null) {
-        await _settingsManager.addEntry(updated);
+        await _addEntry(_settingsManager, updated, lease);
       } else {
-        await _settingsManager.updateEntry(existing.id, updated);
+        await _updateEntry(_settingsManager, existing.id, updated, lease);
       }
       await refreshSettings();
     },
@@ -1944,7 +2478,7 @@ class AppDataStore extends ChangeNotifier {
     required bool showFiveRM,
   }) => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       final current = existing ?? SettingsEntry(id: 0);
       final updated = current.copyWith(
@@ -1957,9 +2491,9 @@ class AppDataStore extends ChangeNotifier {
         showFiveRM: showFiveRM,
       );
       if (existing == null) {
-        await _settingsManager.addEntry(updated);
+        await _addEntry(_settingsManager, updated, lease);
       } else {
-        await _settingsManager.updateEntry(existing.id, updated);
+        await _updateEntry(_settingsManager, existing.id, updated, lease);
       }
       await refreshSettings();
     },
@@ -1969,7 +2503,7 @@ class AppDataStore extends ChangeNotifier {
   /// поля настроек профиля.
   Future<void> saveRestDuration(int seconds) => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       final current = existing ?? SettingsEntry(id: 0);
       final updated = current.copyWith(
@@ -1977,9 +2511,9 @@ class AppDataStore extends ChangeNotifier {
         restDurationSeconds: seconds,
       );
       if (existing == null) {
-        await _settingsManager.addEntry(updated);
+        await _addEntry(_settingsManager, updated, lease);
       } else {
-        await _settingsManager.updateEntry(existing.id, updated);
+        await _updateEntry(_settingsManager, existing.id, updated, lease);
       }
       await refreshSettings();
     },
@@ -1987,10 +2521,10 @@ class AppDataStore extends ChangeNotifier {
 
   Future<void> clearSettings() => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       if (existing != null) {
-        await _settingsManager.deleteEntry(existing.id);
+        await _deleteEntry(_settingsManager, existing.id, lease);
       }
       await refreshSettings();
     },
@@ -2000,7 +2534,7 @@ class AppDataStore extends ChangeNotifier {
   /// Устанавливает только соответствующий флаг, не трогая второй.
   Future<void> markDoubleTapSeen() => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       if (existing != null && existing.workoutTipsDoubleTapSeen) return;
 
@@ -2010,9 +2544,9 @@ class AppDataStore extends ChangeNotifier {
         workoutTipsDoubleTapSeen: true,
       );
       if (existing == null) {
-        await _settingsManager.addEntry(updated);
+        await _addEntry(_settingsManager, updated, lease);
       } else {
-        await _settingsManager.updateEntry(existing.id, updated);
+        await _updateEntry(_settingsManager, existing.id, updated, lease);
       }
       await refreshSettings();
     },
@@ -2021,7 +2555,7 @@ class AppDataStore extends ChangeNotifier {
   /// Отметить, что пользователь открыл длинное нажатие в журнале.
   Future<void> markLongPressSeen() => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       if (existing != null && existing.workoutTipsLongPressSeen) return;
 
@@ -2031,9 +2565,9 @@ class AppDataStore extends ChangeNotifier {
         workoutTipsLongPressSeen: true,
       );
       if (existing == null) {
-        await _settingsManager.addEntry(updated);
+        await _addEntry(_settingsManager, updated, lease);
       } else {
-        await _settingsManager.updateEntry(existing.id, updated);
+        await _updateEntry(_settingsManager, existing.id, updated, lease);
       }
       await refreshSettings();
     },
@@ -2043,7 +2577,7 @@ class AppDataStore extends ChangeNotifier {
   /// Используется при нажатии крестика на плашке.
   Future<void> dismissWorkoutTips() => _mutateVoid(
     touches: [_settingsManager],
-    op: () async {
+    op: (lease) async {
       final existing = _settingsByProfile[_currentProfileId];
       if (existing != null &&
           existing.workoutTipsDoubleTapSeen &&
@@ -2058,9 +2592,9 @@ class AppDataStore extends ChangeNotifier {
         workoutTipsLongPressSeen: true,
       );
       if (existing == null) {
-        await _settingsManager.addEntry(updated);
+        await _addEntry(_settingsManager, updated, lease);
       } else {
-        await _settingsManager.updateEntry(existing.id, updated);
+        await _updateEntry(_settingsManager, existing.id, updated, lease);
       }
       await refreshSettings();
     },
@@ -2072,8 +2606,8 @@ class AppDataStore extends ChangeNotifier {
       _mutate<int>(
         touches: [_measurementCategoryManager],
         requireProfile: false,
-        op: () async {
-          final id = await _measurementCategoryManager.addEntry(entry);
+        op: (lease) async {
+          final id = await _addEntry(_measurementCategoryManager, entry, lease);
           await refreshMeasurementCategories();
           return id;
         },
@@ -2085,8 +2619,8 @@ class AppDataStore extends ChangeNotifier {
   ) => _mutateVoid(
     touches: [_measurementCategoryManager],
     requireProfile: false,
-    op: () async {
-      await _measurementCategoryManager.updateEntry(id, entry);
+    op: (lease) async {
+      await _updateEntry(_measurementCategoryManager, id, entry, lease);
       await refreshMeasurementCategories();
     },
   );
@@ -2094,7 +2628,7 @@ class AppDataStore extends ChangeNotifier {
   Future<void> deleteMeasurementCategory(int id) => _mutateVoid(
     touches: [_measurementCategoryManager, _measurementManager],
     requireProfile: false,
-    op: () async {
+    op: (lease) async {
       await _cascade(
         [_measurementManager, _measurementCategoryManager],
         () async {
@@ -2108,21 +2642,22 @@ class AppDataStore extends ChangeNotifier {
               .map((m) => m.id)
               .toList();
           if (toDelete.isNotEmpty) {
-            await _measurementManager.deleteAll(toDelete);
+            await _deleteAll(_measurementManager, toDelete, lease);
           }
-          await _measurementCategoryManager.deleteEntry(id);
+          await _deleteEntry(_measurementCategoryManager, id, lease);
           await refreshMeasurementCategories();
           await refreshMeasurements();
         },
+        lease: lease,
       );
     },
   );
 
   Future<void> bulkDeleteMeasurements(List<int> ids) => _mutateVoid(
     touches: [_measurementManager],
-    op: () async {
+    op: (lease) async {
       if (ids.isEmpty) return;
-      await _measurementManager.deleteAll(ids);
+      await _deleteAll(_measurementManager, ids, lease);
       await refreshMeasurements();
     },
   );
@@ -2131,11 +2666,11 @@ class AppDataStore extends ChangeNotifier {
 
   Future<int> addMeasurement(MeasurementEntry entry) => _mutate<int>(
     touches: [_measurementManager],
-    op: () async {
+    op: (lease) async {
       final withProfile = entry.profileId == -1
           ? entry.copyWith(profileId: _currentProfileId)
           : entry;
-      final id = await _measurementManager.addEntry(withProfile);
+      final id = await _addEntry(_measurementManager, withProfile, lease);
       await refreshMeasurements();
       return id;
     },
@@ -2143,19 +2678,19 @@ class AppDataStore extends ChangeNotifier {
 
   Future<void> updateMeasurement(int id, MeasurementEntry entry) => _mutateVoid(
     touches: [_measurementManager],
-    op: () async {
+    op: (lease) async {
       final withProfile = entry.profileId == -1
           ? entry.copyWith(id: id, profileId: _currentProfileId)
           : entry;
-      await _measurementManager.updateEntry(id, withProfile);
+      await _updateEntry(_measurementManager, id, withProfile, lease);
       await refreshMeasurements();
     },
   );
 
   Future<void> deleteMeasurement(int id) => _mutateVoid(
     touches: [_measurementManager],
-    op: () async {
-      await _measurementManager.deleteEntry(id);
+    op: (lease) async {
+      await _deleteEntry(_measurementManager, id, lease);
       await refreshMeasurements();
     },
   );
@@ -2163,8 +2698,8 @@ class AppDataStore extends ChangeNotifier {
   /// Восстанавливает измерение после Undo, сохраняя его id.
   Future<void> restoreMeasurement(MeasurementEntry entry) => _mutateVoid(
     touches: [_measurementManager],
-    op: () async {
-      await _measurementManager.insertEntry(entry);
+    op: (lease) async {
+      await _insertEntry(_measurementManager, entry, lease);
       await refreshMeasurements();
     },
   );
@@ -2174,8 +2709,8 @@ class AppDataStore extends ChangeNotifier {
   Future<int> addDayCategory(DayCategoryEntry entry) => _mutate<int>(
     touches: [_dayCategoryManager],
     requireProfile: false,
-    op: () async {
-      final id = await _dayCategoryManager.addEntry(entry);
+    op: (lease) async {
+      final id = await _addEntry(_dayCategoryManager, entry, lease);
       await refreshDayCategories();
       return id;
     },
@@ -2184,8 +2719,8 @@ class AppDataStore extends ChangeNotifier {
   Future<void> updateDayCategory(int id, DayCategoryEntry entry) => _mutateVoid(
     touches: [_dayCategoryManager],
     requireProfile: false,
-    op: () async {
-      await _dayCategoryManager.updateEntry(id, entry);
+    op: (lease) async {
+      await _updateEntry(_dayCategoryManager, id, entry, lease);
       await refreshDayCategories();
     },
   );
@@ -2193,26 +2728,32 @@ class AppDataStore extends ChangeNotifier {
   Future<void> deleteDayCategory(int id) => _mutateVoid(
     touches: [_dayCategoryManager, _trainingDayManager],
     requireProfile: false,
-    op: () async {
-      final toUpdate = <int, TrainingDayEntry>{};
-      for (final day in _trainingDays) {
-        if (day.categoryId == id) {
-          toUpdate[day.id] = TrainingDayEntry(
-            id: day.id,
-            profileId: day.profileId,
-            name: day.name,
-            exercises: day.exercises,
-            categoryId: 0,
-            comment: day.comment,
-          );
-        }
-      }
-      if (toUpdate.isNotEmpty) {
-        await _trainingDayManager.updateAll(toUpdate);
-      }
-      await _dayCategoryManager.deleteEntry(id);
-      await refreshDayCategories();
-      await refreshTrainingDays();
+    op: (lease) async {
+      await _cascade(
+        [_trainingDayManager, _dayCategoryManager],
+        () async {
+          final toUpdate = <int, TrainingDayEntry>{};
+          for (final day in _trainingDays) {
+            if (day.categoryId == id) {
+              toUpdate[day.id] = TrainingDayEntry(
+                id: day.id,
+                profileId: day.profileId,
+                name: day.name,
+                exercises: day.exercises,
+                categoryId: 0,
+                comment: day.comment,
+              );
+            }
+          }
+          if (toUpdate.isNotEmpty) {
+            await _updateAll(_trainingDayManager, toUpdate, lease);
+          }
+          await _deleteEntry(_dayCategoryManager, id, lease);
+          await refreshDayCategories();
+          await refreshTrainingDays();
+        },
+        lease: lease,
+      );
     },
   );
 

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 
 import '../../data/base_entry.dart';
@@ -5,6 +7,9 @@ import '../../data/workout_entry.dart';
 import '../../repositories/app_data_store.dart';
 import '../../utils/backup_manager.dart';
 import '../../data/entity_repository.dart';
+import '../../data/leased_entity_repository.dart';
+import '../../data/storage_recovery_registry.dart';
+import '../../data/storage_write_gate.dart';
 import 'csv_helpers.dart';
 import 'entities/training_day_sheet.dart';
 import 'export_format.dart';
@@ -18,6 +23,17 @@ import 'xlsx_reader.dart';
 import 'zip_csv_reader.dart';
 import '../../constants.dart';
 import '../../data/profile_owned_entry.dart';
+
+/// Единый текст отказа `import` при неразрешённом карантине.
+///
+/// `pending` имеет отдельную семантику (`pendingRecoveryExists`) и
+/// проверяется раньше; этот текст — для активного карантина без pending
+/// (битый main/legacy-сирота).
+const String _kQuarantineImportMessage =
+    'Есть неразрешённый карантин. Импорт отменён, данные не изменены. '
+    'Сначала разрешите карантин в диалоге «Повреждённые файлы» '
+    '(для справочников — выгрузите файл и восстановите вручную или '
+    'восстановите данные из резервной копии), затем повторите импорт.';
 
 /// Двухфазный импорт (план v3 §3.4).
 ///
@@ -100,6 +116,16 @@ class DataImporter {
       ]);
     }
 
+    // Активный карантин/pending: import писал бы через менеджеры в
+    // pending, а откат не удалил бы созданные pending-файлы. Отказ до
+    // парсинга/валидации и любых записей; `pending` выше сохраняет свою
+    // отдельную семантику.
+    if (store.hasAnyUnresolvedQuarantine) {
+      return ImportPreview.failed([
+        ImportError.error('quarantine', _kQuarantineImportMessage),
+      ]);
+    }
+
     final parse = await _parseAndValidate(bytes, format);
     if (parse.hasErrors) {
       return ImportPreview.failed(parse.errors, warnings: parse.warnings);
@@ -142,14 +168,67 @@ class DataImporter {
     List<int> bytes,
     ExportFormat format, {
     required bool deleteMissing,
+  }) {
+    return StorageWriteGate.shared.run(
+      (lease) => _applyImportSerialized(
+        lease,
+        bytes,
+        format,
+        deleteMissing: deleteMissing,
+      ),
+    );
+  }
+
+  Future<ImportResult> _applyImportSerialized(
+    StorageLease lease,
+    List<int> bytes,
+    ExportFormat format, {
+    required bool deleteMissing,
   }) async {
+    // Барьер по фактическому каноническому каталогу store. canMutate*
+    // не участвуют. Для in-memory withManagers (storageDirectory == null)
+    // disk-барьер не проверяется.
+    final storedDir = store.storageDirectory;
+    String? canonicalDirKey;
+    if (storedDir != null) {
+      try {
+        final key = await StorageRecoveryRegistry.canonicalize(storedDir);
+        canonicalDirKey = key;
+        final blocked =
+            store.storageNeedsResync ||
+            StorageRecoveryRegistry.cacheNeedsResync(key) ||
+            await StorageRecoveryRegistry.hasPreparedJournal(
+              Directory(key),
+            );
+        if (blocked) {
+          return ImportResult.failed([
+            ImportError.error(
+              'storage',
+              'Хранилище заблокировано незавершённой операцией или '
+              'барьером. Импорт отменён, данные не изменены.',
+            ),
+          ]);
+        }
+      } catch (e) {
+        return ImportResult.failed([
+          ImportError.error('storage', 'Хранилище недоступно: $e'),
+        ]);
+      }
+    }
+
     // Защита от гонки: preview прошёл, но pending появился между
-    // preview и apply. `reloadAll` после apply всё равно загрузил бы
-    // pending, поэтому отказываем до backup/apply.
+    // preview и apply.
     if (store.hasAnyPendingRecovery) {
       return ImportResult.pendingRecoveryExists();
     }
-    
+    // Активный карантин (битый main/legacy-сирота): отказ до backup,
+    // парсинга и любых записей — import не должен создавать pending.
+    if (store.hasAnyUnresolvedQuarantine) {
+      return ImportResult.failed([
+        ImportError.error('quarantine', _kQuarantineImportMessage),
+      ]);
+    }
+
     // 1. Повторная валидация (защита от гонки).
     final parse = await _parseAndValidate(bytes, format);
     if (parse.hasErrors) {
@@ -158,8 +237,12 @@ class DataImporter {
     final payload = parse.payload!;
     final ctx = parse.ctx!;
 
-    // 2. Auto-backup — ОБЯЗАТЕЛЕН (backup-first).
-    final backupPath = await BackupManager.createPreImportBackup();
+    // 2. Auto-backup — ОБЯЗАТЕЛЕН (backup-first), в фактическом
+    // каталоге store под тем же lease.
+    final backupPath = await BackupManager.createPreImportBackup(
+      lease: lease,
+      appDocDir: storedDir,
+    );
     if (backupPath == null) {
       return ImportResult.backupFailed(
         'Не удалось создать резервную копию перед импортом. '
@@ -167,14 +250,18 @@ class DataImporter {
       );
     }
 
+    final backupDir =
+        await BackupManager.resolveAppDocDir(dir: storedDir);
+
     // 3. Применение с rollback при сбое.
     try {
       final (added, updated, deleted) = await _applySections(
         payload,
         ctx,
         deleteMissing: deleteMissing,
+        lease: lease,
       );
-      await store.reloadAll();
+      await store.reloadAll(lease: lease);
       return ImportResult.success(
         added: added,
         updated: updated,
@@ -183,11 +270,20 @@ class DataImporter {
       );
     } catch (e, st) {
       debugPrint('DataImporter.applyImport: apply failed: $e\n$st');
-      // Multi-backup rollback: пробуем все бэкапы пула
-      // `backup_pre_import_*`, свежий первым. Если свежий битый —
-      // откатываемся из старого. Cross-pool не делаем.
-      final restoredPath = await BackupManager.restoreFromAnyImportBackup();
+      // Multi-backup rollback locked-вариантом: без gate и без проверки
+      // барьера (после уже начатых изменений).
+      final restoredPath =
+          await BackupManager.restoreFromAnyImportBackupLocked(
+            lease: lease,
+            appDocDir: backupDir,
+          );
       if (restoredPath == null) {
+        if (canonicalDirKey != null) {
+          StorageRecoveryRegistry.setCacheNeedsResync(
+            canonicalDirKey,
+            true,
+          );
+        }
         return ImportResult.applyFailedRollbackFailed(
           backupPath: backupPath, // самый свежий, создан в начале
           exception: e,
@@ -195,7 +291,7 @@ class DataImporter {
         );
       }
       try {
-        await store.reloadAll();
+        await store.reloadAll(lease: lease);
         return ImportResult.applyFailedRolledBack(
           backupPath: restoredPath, // тот, из которого реально откатились
           exception: e,
@@ -206,6 +302,14 @@ class DataImporter {
           'DataImporter.applyImport: reload after rollback failed: '
           '$reloadError\n$reloadSt',
         );
+        // Файлы могут быть восстановлены, но память не подтверждена —
+        // барьер до освобождения lease.
+        if (canonicalDirKey != null) {
+          StorageRecoveryRegistry.setCacheNeedsResync(
+            canonicalDirKey,
+            true,
+          );
+        }
         return ImportResult.applyFailedRollbackFailed(
           backupPath: restoredPath,
           exception: e,
@@ -217,10 +321,56 @@ class DataImporter {
 
   // ==================== Применение секций ====================
 
+  Future<void> _repoInsertAll(
+    EntityRepository<dynamic> repo,
+    List<dynamic> entries,
+    StorageLease lease,
+  ) async {
+    if (repo is LeasedEntityRepository) {
+      await (repo as LeasedEntityRepository<dynamic>).insertAllLeased(
+        entries,
+        lease,
+      );
+      return;
+    }
+    await repo.insertAll(entries);
+  }
+
+  Future<void> _repoUpdateAll(
+    EntityRepository<dynamic> repo,
+    Map<int, dynamic> entries,
+    StorageLease lease,
+  ) async {
+    if (repo is LeasedEntityRepository) {
+      await (repo as LeasedEntityRepository<dynamic>).updateAllLeased(
+        entries,
+        lease,
+      );
+      return;
+    }
+    await repo.updateAll(entries);
+  }
+
+  Future<void> _repoDeleteAll(
+    EntityRepository<dynamic> repo,
+    List<int> ids,
+    StorageLease lease,
+  ) async {
+    if (repo is LeasedEntityRepository) {
+      await (repo as LeasedEntityRepository<dynamic>).deleteAllLeased(
+        ids,
+        lease,
+      );
+      return;
+    }
+    await repo.deleteAll(ids);
+  }
+
   Future<(int added, int updated, int deleted)> _applySections(
     SheetPayload payload,
     SheetResolveContext ctx, {
     required bool deleteMissing,
+    required StorageLease lease,
   }) async {
     var added = 0;
     var updated = 0;
@@ -262,11 +412,11 @@ class DataImporter {
 
       final repo = _repositoryFor(entity.sectionName);
       if (toCreate.isNotEmpty) {
-        await repo.insertAll(toCreate);
+        await _repoInsertAll(repo, toCreate, lease);
         added += toCreate.length;
       }
       if (toUpdate.isNotEmpty) {
-        await repo.updateAll(toUpdate);
+        await _repoUpdateAll(repo, toUpdate, lease);
         updated += toUpdate.length;
       }
     }
@@ -280,7 +430,7 @@ class DataImporter {
         if (!payload.hasSection(section)) continue;
         final ids = _computeDeletionsForSection(payload, ctx, section);
         if (ids.isEmpty) continue;
-        await _repositoryFor(section).deleteAll(ids);
+        await _repoDeleteAll(_repositoryFor(section), ids, lease);
         deleted += ids.length;
       }
     }

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:convert';
 
 import 'package:archive/archive.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
@@ -12,6 +13,8 @@ import 'file_picker_provider.dart';
 import 'package:path/path.dart' as p;
 
 import '../constants.dart';
+import '../data/storage_recovery_registry.dart';
+import '../data/storage_write_gate.dart';
 import '../repositories/app_data_store.dart';
 import '../widgets/confirm_restore_dialog.dart';
 import 'message_notifier.dart';
@@ -22,7 +25,7 @@ import 'timestamp.dart';
 /// Итог выполнения тестируемого ядра `restore()`.
 ///
 /// Введён для явной проверки в unit-тестах: каждая ветка
-/// [BackupManager.performRestoreCore] возвращает один из вариантов,
+/// [BackupManager.performRestoreLocked] возвращает один из вариантов,
 /// и тест проверяет и outcome, и вызванный колбэк (`showInfo` /
 /// `showWarning` / `showError`).
 enum RestoreOutcome {
@@ -53,7 +56,7 @@ enum RestoreOutcome {
   /// Возвращается **до** создания auto-backup и до распаковки.
   /// Данные не тронуты, `appDocDir` не модифицирован, лишний
   /// `backup_pre_restore_*` не создан. Текст ошибки показывается
-  /// внутри `performRestoreCore` — UI-обёртка `restore()` исход
+  /// внутри `performRestoreLocked` — UI-обёртка `restore()` исход
   /// не разбирает.
   invalidBackup,
 
@@ -71,6 +74,32 @@ enum RestoreOutcome {
   /// «файл слишком большой», а не «это не наша копия». Отказ до
   /// auto-backup и до распаковки, данные не тронуты.
   tooLarge,
+
+  /// Хранилище заблокировано барьером (cache/prepared) или каталог
+  /// store не совпадает с фактическим — restore ничего не менял.
+  storageBlocked,
+}
+
+/// Вид сообщения, которое locked-ядро restore возвращает как данные
+/// (показывается внешней UI-обёрткой уже после освобождения lease).
+enum RestoreMessageKind { info, warning, error }
+
+final class RestoreMessage {
+  final RestoreMessageKind kind;
+  final String text;
+
+  const RestoreMessage(this.kind, this.text);
+}
+
+/// Результат locked-ядра restore: исход + сообщения-данные.
+final class RestoreExecution {
+  final RestoreOutcome outcome;
+  final List<RestoreMessage> messages;
+
+  const RestoreExecution({
+    required this.outcome,
+    this.messages = const [],
+  });
 }
 
 class BackupManager {
@@ -103,12 +132,18 @@ class BackupManager {
   @visibleForTesting
   static Future<Directory> Function() tempDirProvider = getTemporaryDirectory;
 
+  /// Тестовый hook: вызывается внутри lease во время сборки ZIP.
+  @visibleForTesting
+  static Future<void> Function()? debugOnBuild;
+
   @visibleForTesting
   static void reset() {
     appDocDirProvider = getApplicationDocumentsDirectory;
     tempDirProvider = getTemporaryDirectory;
+    debugOnBuild = null;
     pickFileProvider = FilePicker.pickFile;
     shareProvider = (params) => SharePlus.instance.share(params);
+    confirmRestoreProvider = showConfirmRestoreDialog;
   }
 
   @visibleForTesting
@@ -123,6 +158,21 @@ class BackupManager {
   static Future<ShareResult> Function(ShareParams) shareProvider = (params) =>
       SharePlus.instance.share(params);
 
+  /// Провайдер подтверждения restore (по умолчанию — реальный диалог).
+  /// Тестам позволяет удерживать «диалог» на Completer и проверять порядок
+  /// confirm → lease → locked-ядро → сообщения.
+  @visibleForTesting
+  static Future<bool> Function({
+    required BuildContext context,
+    required String archiveName,
+    required String currentProfileName,
+    required int activeWorkoutsCount,
+    required int activeMeasurementsCount,
+    required int activeTrainingDaysCount,
+    required int profilesCount,
+    required int exercisesCount,
+  }) confirmRestoreProvider = showConfirmRestoreDialog;
+
   /// Провайдер распаковки. По умолчанию — [_extractZipToDocs].
   /// Подменяется в тестах, когда нужно воспроизвести сбой распаковки
   /// (например, при проверке ветки отката).
@@ -130,19 +180,59 @@ class BackupManager {
   static Future<bool> Function(File zip, Directory dest)
   extractZipToDocsProvider = _extractZipToDocs;
 
+  /// Фактический каталог документов для оркестраторов: явный (канонический
+  /// store.storageDirectory) или провайдер по умолчанию.
+  static Future<Directory> resolveAppDocDir({Directory? dir}) async =>
+      dir ?? await appDocDirProvider();
+
   // ========== @visibleForTesting-обёртки ==========
+
+  static void _checkLease(StorageLease lease) {
+    if (!identical(lease.gate, StorageWriteGate.shared) || !lease.isActive) {
+      throw StateError(
+        'BackupManager: lease неактивен или не принадлежит shared gate',
+      );
+    }
+  }
+
+  /// Барьер по фактическому каноническому каталогу: cache + prepared.
+  static Future<bool> _storageBlocked(Directory dir) async {
+    final key = await StorageRecoveryRegistry.canonicalize(dir);
+    if (StorageRecoveryRegistry.isBlocked(key)) return true;
+    return StorageRecoveryRegistry.hasPreparedJournal(Directory(key));
+  }
 
   @visibleForTesting
   static Future<List<int>?> buildZipBytesForTesting(Directory appDocDir) =>
-      _buildZipBytes(appDocDir);
+      StorageWriteGate.shared.run(
+        (lease) => _buildZipBytes(appDocDir, lease: lease),
+      );
 
   @visibleForTesting
   static Future<File?> createAutoBackupForTesting(Directory appDocDir) =>
-      _createAutoBackup(appDocDir);
+      StorageWriteGate.shared.run(
+        (lease) => _createAutoBackup(appDocDir, lease: lease),
+      );
 
   @visibleForTesting
   static Future<File?> createPreImportBackupForTesting(Directory appDocDir) =>
-      _createAutoBackup(appDocDir, prefix: 'backup_pre_import_');
+      StorageWriteGate.shared.run(
+        (lease) => _createAutoBackup(
+          appDocDir,
+          lease: lease,
+          prefix: 'backup_pre_import_',
+        ),
+      );
+
+  @visibleForTesting
+  static Future<bool> isDrBlackFitBackupForTesting(String zipPath) =>
+      _isDrBlackFitBackup(zipPath);
+
+  @visibleForTesting
+  static bool isReservedTxNameForTesting(
+    String name, {
+    required bool isWindows,
+  }) => _isReservedTxEntryName(name, isWindows: isWindows);
 
   /// Создаёт auto-backup перед импортом (`backup_pre_import_<ts>.zip`).
   ///
@@ -150,14 +240,23 @@ class BackupManager {
   /// файлы только с этим префиксом (итого до 3 в каждом пуле).
   ///
   /// Возвращает абсолютный путь к созданному файлу или `null` при
-  /// ошибке (нет данных / нет места / permission denied). `DataImporter`
-  /// (PR4) на `null` возвращает `ImportResult.backupFailed` и
-  /// **отменяет** импорт — backup обязателен для rollback.
-  static Future<String?> createPreImportBackup() async {
+  /// ошибке/барьере. `DataImporter` на `null` возвращает
+  /// `ImportResult.backupFailed` и **отменяет** импорт.
+  static Future<String?> createPreImportBackup({
+    StorageLease? lease,
+    Directory? appDocDir,
+  }) async {
+    if (lease == null) {
+      return StorageWriteGate.shared.run(
+        (l) => createPreImportBackup(lease: l, appDocDir: appDocDir),
+      );
+    }
+    _checkLease(lease);
     try {
-      final appDocDir = await appDocDirProvider();
+      final dir = appDocDir ?? await appDocDirProvider();
       final file = await _createAutoBackup(
-        appDocDir,
+        dir,
+        lease: lease,
         prefix: 'backup_pre_import_',
       );
       return file?.path;
@@ -168,35 +267,81 @@ class BackupManager {
   }
 
   /// Откат импорта: пробует все бэкапы пула `backup_pre_import_*`,
-  /// свежий первым. Возвращает путь успешного или `null`, если
-  /// пул пуст или все битые.
+  /// свежий первым. Возвращает путь успешного или `null`.
   ///
-  /// Не бросает — вызывающий (`DataImporter.applyImport`) на `null`
-  /// уходит в `applyFailedRollbackFailed` и показывает путь к
-  /// самому свежему (тот, что создан в начале `applyImport`).
-  static Future<String?> restoreFromAnyImportBackup() async {
+  /// Публичная обёртка проверяет барьер по фактическому каталогу и при
+  /// барьере отказывает. Внутренний locked-вариант (`...Locked`) нужен
+  /// для rollback после уже начатых изменений и барьер не проверяет.
+  static Future<String?> restoreFromAnyImportBackup({
+    StorageLease? lease,
+    Directory? appDocDir,
+  }) async {
+    if (lease == null) {
+      return StorageWriteGate.shared.run(
+        (l) => restoreFromAnyImportBackup(lease: l, appDocDir: appDocDir),
+      );
+    }
+    _checkLease(lease);
     try {
-      final appDocDir = await appDocDirProvider();
-      return await _tryRestoreFromAnyBackup(appDocDir, 'backup_pre_import_');
+      final dir = appDocDir ?? await appDocDirProvider();
+      if (await _storageBlocked(dir)) return null;
+      return await _tryRestoreFromAnyBackup(dir, 'backup_pre_import_');
     } catch (e) {
       debugPrint('BackupManager.restoreFromAnyImportBackup failed: $e');
       return null;
     }
   }
 
-  /// Распаковывает [zipPath] в `appDocDir`. Публичная обёртка над
-  /// `extractZipToDocsProvider` — нужна `DataImporter` для rollback
-  /// после сбоя apply (см. план v3 §3.4, фаза 2).
-  ///
-  /// Возвращает `true` при успехе, `false` при любой ошибке (не
-  /// бросает — rollback не должен маскировать оригинальное исключение
-  /// из apply).
-  static Future<bool> restoreFromZip(String zipPath) async {
+  /// Locked-вариант отката импорта: без gate и без проверки барьера.
+  static Future<String?> restoreFromAnyImportBackupLocked({
+    required StorageLease lease,
+    required Directory appDocDir,
+  }) async {
+    _checkLease(lease);
     try {
-      final appDocDir = await appDocDirProvider();
-      return await extractZipToDocsProvider(File(zipPath), appDocDir);
+      return await _tryRestoreFromAnyBackup(appDocDir, 'backup_pre_import_');
+    } catch (e) {
+      debugPrint(
+        'BackupManager.restoreFromAnyImportBackupLocked failed: $e',
+      );
+      return null;
+    }
+  }
+
+  /// Распаковывает [zipPath] в каталог. Публичная обёртка над
+  /// `extractZipToDocsProvider`; при барьере отказывает.
+  static Future<bool> restoreFromZip(
+    String zipPath, {
+    StorageLease? lease,
+    Directory? appDocDir,
+  }) async {
+    if (lease == null) {
+      return StorageWriteGate.shared.run(
+        (l) => restoreFromZip(zipPath, lease: l, appDocDir: appDocDir),
+      );
+    }
+    _checkLease(lease);
+    try {
+      final dir = appDocDir ?? await appDocDirProvider();
+      if (await _storageBlocked(dir)) return false;
+      return await extractZipToDocsProvider(File(zipPath), dir);
     } catch (e) {
       debugPrint('BackupManager.restoreFromZip failed: $e');
+      return false;
+    }
+  }
+
+  /// Locked-вариант распаковки: без gate и без проверки барьера.
+  static Future<bool> restoreFromZipLocked({
+    required String zipPath,
+    required Directory appDocDir,
+    required StorageLease lease,
+  }) async {
+    _checkLease(lease);
+    try {
+      return await extractZipToDocsProvider(File(zipPath), appDocDir);
+    } catch (e) {
+      debugPrint('BackupManager.restoreFromZipLocked failed: $e');
       return false;
     }
   }
@@ -248,6 +393,20 @@ class BackupManager {
         return false;
       }
 
+      // Сервисный каталог журнала не может быть внесён архивом.
+      for (final entry in archive) {
+        if (_isReservedTxEntryName(
+          entry.name,
+          isWindows: Platform.isWindows,
+        )) {
+          debugPrint(
+            'BackupManager._isDrBlackFitBackup: reserved tx entry: '
+            '${entry.name}',
+          );
+          return false;
+        }
+      }
+
       final presentNames = archive.files
           .where((f) => f.isFile)
           .map((f) => f.name)
@@ -260,30 +419,72 @@ class BackupManager {
     }
   }
 
-  /// Собирает ZIP-байты из `_dataFiles` + `icons/` в `appDocDir`.
-  /// Возвращает `null`, если бэкапить нечего.
+  /// Собирает ZIP-байты из `_dataFiles` + `icons/` + recovery-артефактов
+  /// в `appDocDir`. Возвращает `null`, если бэкапить нечего.
   ///
-  /// **Все 10 JSON всегда.** Если файла нет, пишем пустой `[]`. Это
-  /// нужно для `_isDrBlackFitBackup` (требует все 10 в ZIP) и для
-  /// консистентного restore: отсутствовавший файл превращается в
-  /// пустой — те же данные, что и до бэкапа (пустой список).
+  /// **Все 10 JSON всегда.** Источник штатного слота `<fileName>` —
+  /// `pending > main > самая свежая mainCorrupt > самая свежая
+  /// pendingCorrupt > []`. «Свежесть» копий — по `(timestamp, path)`,
+  /// как в `DataManager.listCorruptFiles` (не полное имя: `_10` vs `_2`).
+  /// Отсутствующий файл → `[]`.
   ///
-  /// «Бэкапить нечего» — нет ни одного реального файла данных и нет
-  /// иконок. Пустые `[]` под отсутствующие файлы содержимым не
-  /// считаются: `backup()` на пустом store по-прежнему возвращает
-  /// null.
-  static Future<List<int>?> _buildZipBytes(Directory appDocDir) async {
-    // Есть ли хоть один реальный файл данных? Учитываем и pending:
-    // если main пуст/отсутствует, а pending есть — store не пуст
-    // (у пользователя данные в pending после карантина).
+  /// «Бэкапить нечего» — нет ни одного main/pending/corrupt-файла, ни
+  /// любого recovery-артефакта ([_isRecoveryArtifact]), ни иконок.
+  ///
+  /// **Fail-closed подтверждение старого источника (D4):**
+  ///  * main существует, но битый (невалидный UTF-8/JSON/не-список), а
+  ///    штатный слот занят pending → исходные байты main обязаны быть
+  ///    отдельным **same-base** recovery-артефактом (имя начинается с
+  ///    `$base.` и имеет допустимый recovery-префикс) с теми же байтами;
+  ///  * main отсутствует, pending есть и рядом есть corrupt-копии →
+  ///    выбранная самая свежая `mainCorrupt` (или `pendingCorrupt`)
+  ///    обязана быть отдельным entry с тем же basename/base и байтами;
+  ///  * иначе — `StateError` (`backup()` → строка ошибки, auto-backup →
+  ///    `null`, restore/import отменяются защитно).
+  ///
+  /// Свежий pending без старых копий и валидный main при pending
+  /// подтверждения не требуют: backup не отказывает просто из-за карантина.
+  /// Формат/бюджеты не меняются (артефакты — 8 МБ, архив — 45 МБ).
+  static Future<List<int>?> _buildZipBytes(
+    Directory appDocDir, {
+    StorageLease? lease,
+  }) async {
+    // Guard по фактическому каноническому каталогу до листинга/чтения
+    // data-файлов. Возвращает null (бэкап не создаётся). Только
+    // @visibleForTesting-совместимый legacy-путь вызывает без lease.
+    if (lease != null && await _storageBlocked(appDocDir)) {
+      debugPrint('BackupManager._buildZipBytes: storage blocked');
+      return null;
+    }
+    final hook = debugOnBuild;
+    if (hook != null) await hook();
+
+    // Один листинг верхнего уровня: main/pending/corrupt/recovery-артефакты.
+    final topLevelFiles = <File>[];
+    try {
+      await for (final entity in appDocDir.list()) {
+        if (entity is File) topLevelFiles.add(entity);
+      }
+    } catch (e) {
+      debugPrint('BackupManager._buildZipBytes: list failed: $e');
+    }
+    final filesByName = <String, File>{
+      for (final f in topLevelFiles) _lastSegment(f): f,
+    };
+
     var hasRealDataFile = false;
     for (final fileName in _dataFiles) {
-      final file = File('${appDocDir.path}/$fileName');
-      final pending = File('${appDocDir.path}/$fileName.recovery-pending.json');
-      if (await file.exists() || await pending.exists()) {
+      final base = _baseOf(fileName);
+      if (filesByName.containsKey(fileName) ||
+          filesByName.containsKey('$fileName.recovery-pending.json') ||
+          _corruptCopies(topLevelFiles, base).isNotEmpty ||
+          _pendingCorruptCopies(topLevelFiles, base).isNotEmpty) {
         hasRealDataFile = true;
-        break;
       }
+    }
+    if (!hasRealDataFile) {
+      hasRealDataFile = topLevelFiles
+          .any((f) => _isRecoveryArtifact(_lastSegment(f)));
     }
 
     final iconsDir = Directory('${appDocDir.path}/icons');
@@ -294,26 +495,84 @@ class BackupManager {
       }
     }
 
-    // Пустой store (нет ни данных, ни иконок) — нечего бэкапить.
+    // Пустой store (нет ни данных/карантинов/артефактов, ни иконок).
     if (!hasRealDataFile && iconFiles.isEmpty) return null;
 
     final archive = Archive();
 
-    // Все 10 JSON — всегда. Отсутствующие → `[]`.
-    // Приоритет pending: если у файла есть `<name>.recovery-pending.json`,
-    // упаковываем его вместо (возможно битого) main — иначе бэкап
-    // содержал бы устаревшее/битое состояние, а pending-данные
-    // потерялись бы при restore.
+    // Требования D4 для каждого base (проверяются после сборки ZIP).
+    final rawMainRequirements = <String, List<int>>{};
+    final legacyCopyRequirements =
+        <String, ({String name, List<int> bytes})>{};
+
     for (final fileName in _dataFiles) {
-      final mainFile = File('${appDocDir.path}/$fileName');
-      final pendingFile = File(
-        '${appDocDir.path}/$fileName.recovery-pending.json',
-      );
-      final source = await pendingFile.exists() ? pendingFile : mainFile;
-      final bytes = await source.exists()
+      final base = _baseOf(fileName);
+      final mainFile = filesByName[fileName];
+      final pendingFile = filesByName['$fileName.recovery-pending.json'];
+      final mainCorrupts = _corruptCopies(topLevelFiles, base);
+      final pendingCorrupts = _pendingCorruptCopies(topLevelFiles, base);
+
+      List<int>? mainBytes;
+      var mainIsCorrupt = false;
+      if (mainFile != null) {
+        try {
+          mainBytes = await mainFile.readAsBytes();
+        } catch (e) {
+          throw StateError(
+            'Не удалось прочитать основной файл $base для подтверждения '
+            'резервной копии',
+          );
+        }
+        mainIsCorrupt = _isCorruptMainBytes(mainBytes);
+      }
+
+      // Источник штатного слота.
+      final File? source;
+      if (pendingFile != null) {
+        source = pendingFile;
+      } else if (mainFile != null) {
+        source = mainFile;
+      } else {
+        source = _pickLatestCorrupt(mainCorrupts, prefix: '$base.corrupt-') ??
+            _pickLatestCorrupt(
+              pendingCorrupts,
+              prefix: '$base.recovery-pending.corrupt-',
+            );
+      }
+      final bytes = source != null
           ? await source.readAsBytes()
           : utf8.encode('[]');
       archive.addFile(ArchiveFile(fileName, bytes.length, bytes));
+
+      if (mainFile != null && mainIsCorrupt && pendingFile != null) {
+        // Слот занят pending — raw main обязан быть подтверждён
+        // отдельным same-base recovery-артефактом.
+        rawMainRequirements[base] = mainBytes!;
+      } else if (mainFile == null &&
+          pendingFile != null &&
+          (mainCorrupts.isNotEmpty || pendingCorrupts.isNotEmpty)) {
+        // Legacy-сирота с pending: выбранная самая свежая копия обязана
+        // быть добавлена отдельным entry тем же basename/base/байтами.
+        final chosen =
+            _pickLatestCorrupt(mainCorrupts, prefix: '$base.corrupt-') ??
+                _pickLatestCorrupt(
+                  pendingCorrupts,
+                  prefix: '$base.recovery-pending.corrupt-',
+                );
+        if (chosen != null) {
+          final name = _lastSegment(chosen);
+          List<int> chosenBytes;
+          try {
+            chosenBytes = await chosen.readAsBytes();
+          } catch (e) {
+            throw StateError(
+              'Не удалось подтвердить сохранение исходных байт '
+              'повреждённого main/карантинной копии: $base',
+            );
+          }
+          legacyCopyRequirements[base] = (name: name, bytes: chosenBytes);
+        }
+      }
     }
 
     for (final file in iconFiles) {
@@ -322,26 +581,27 @@ class BackupManager {
       archive.addFile(ArchiveFile(relativePath, bytes.length, bytes));
     }
 
-    // Recovery-артефакты: переносимые снимки. Бюджет — чтобы бэкап
-    // оставался в пределах 50 МБ и auto-backup rollback не ломался.
+    // Recovery-артефакты: переносимые снимки и corrupt-копии. Бюджет —
+    // чтобы бэкап оставался в пределах 50 МБ и auto-backup rollback не
+    // ломался. Фактически добавленные `(basename, bytes)` — для
+    // fail-closed проверки D4 (иконки и 10 data-слотов не считаются).
     var artifactBytes = 0;
     var totalBytes = archive.files.fold<int>(0, (s, f) => s + f.size);
     const artifactBudget = 8 * 1024 * 1024;
     const backupBudget = 45 * 1024 * 1024;
-    final artifacts = <File>[];
-    await for (final entity in appDocDir.list()) {
-      if (entity is! File) continue;
-      final name = entity.path.split(Platform.pathSeparator).last;
-      if (_isRecoveryArtifact(name)) artifacts.add(entity);
-    }
-    artifacts.sort((a, b) => a.path.compareTo(b.path));
+    final addedArtifacts = <({String name, List<int> bytes})>[];
+    final artifacts = topLevelFiles
+        .where((f) => _isRecoveryArtifact(_lastSegment(f)))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
     for (final file in artifacts) {
       try {
         final bytes = await file.readAsBytes();
         if (artifactBytes + bytes.length > artifactBudget) continue;
         if (totalBytes + bytes.length > backupBudget) continue;
-        final name = file.path.split(Platform.pathSeparator).last;
+        final name = _lastSegment(file);
         archive.addFile(ArchiveFile(name, bytes.length, bytes));
+        addedArtifacts.add((name: name, bytes: bytes));
         artifactBytes += bytes.length;
         totalBytes += bytes.length;
       } catch (e) {
@@ -349,12 +609,142 @@ class BackupManager {
       }
     }
 
+    // D4: подтверждение старого источника, привязанное к base/имени.
+    for (final entry in rawMainRequirements.entries) {
+      final base = entry.key;
+      final requiredBytes = entry.value;
+      final confirmed = addedArtifacts.any(
+        (a) =>
+            _isSameBaseRecoveryArtifactName(a.name, base) &&
+            listEquals(a.bytes, requiredBytes),
+      );
+      if (!confirmed) {
+        throw StateError(
+          'Не удалось подтвердить сохранение исходных байт повреждённого '
+          'main/карантинной копии: $base',
+        );
+      }
+    }
+    for (final entry in legacyCopyRequirements.entries) {
+      final base = entry.key;
+      final req = entry.value;
+      final confirmed = addedArtifacts.any(
+        (a) => a.name == req.name && listEquals(a.bytes, req.bytes),
+      );
+      if (!confirmed) {
+        throw StateError(
+          'Не удалось подтвердить сохранение исходных байт повреждённого '
+          'main/карантинной копии: $base',
+        );
+      }
+    }
+
     return ZipEncoder().encode(archive);
+  }
+
+  static String _lastSegment(File file) =>
+      file.path.split(RegExp(r'[\\/]')).last;
+
+  static String _baseOf(String fileName) => fileName.endsWith('.json')
+      ? fileName.substring(0, fileName.length - 5)
+      : fileName;
+
+  static List<File> _corruptCopies(List<File> files, String base) => files
+      .where((f) {
+        final n = _lastSegment(f);
+        return n.startsWith('$base.corrupt-') && n.endsWith('.json');
+      })
+      .toList();
+
+  static List<File> _pendingCorruptCopies(List<File> files, String base) =>
+      files.where((f) {
+        final n = _lastSegment(f);
+        return n.startsWith('$base.recovery-pending.corrupt-') &&
+            n.endsWith('.json');
+      }).toList();
+
+  /// Та же проверка «main целиком валиден», что у `DataManager`:
+  /// `utf8.decode` + `jsonDecode` (BOM снимается) дал `List`. Валидность
+  /// отдельных записей не проверяется.
+  static bool _isCorruptMainBytes(List<int> bytes) {
+    try {
+      final contents = utf8.decode(bytes);
+      final stripped = contents.startsWith('\uFEFF')
+          ? contents.substring(1)
+          : contents;
+      final decoded = jsonDecode(stripped);
+      return decoded is! List;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// `<ts>[_N]` из `<prefix><ts>[_N].json`; правила совпадают с
+  /// `DataManager._parseCorruptTimestamp`. Невалидный timestamp → epoch 0.
+  static DateTime _parseCorruptTimestampName(
+    String name, {
+    required String prefix,
+  }) {
+    if (!name.startsWith(prefix) || !name.endsWith('.json')) {
+      return DateTime.fromMillisecondsSinceEpoch(0);
+    }
+    var ts = name.substring(prefix.length, name.length - 5);
+    final underscore = ts.lastIndexOf('_');
+    if (underscore > 0) {
+      ts = ts.substring(0, underscore);
+    }
+    final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})$')
+        .firstMatch(ts);
+    if (m == null) return DateTime.fromMillisecondsSinceEpoch(0);
+    return DateTime(
+      int.parse(m[1]!),
+      int.parse(m[2]!),
+      int.parse(m[3]!),
+      int.parse(m[4]!),
+      int.parse(m[5]!),
+      int.parse(m[6]!),
+    );
+  }
+
+  /// Самая свежая копия по `(timestamp, path)` (как
+  /// `DataManager.listCorruptFiles`).
+  static File? _pickLatestCorrupt(
+    List<File> files, {
+    required String prefix,
+  }) {
+    if (files.isEmpty) return null;
+    final sorted = List<File>.of(files)
+      ..sort((a, b) {
+        final byTs = _parseCorruptTimestampName(
+          _lastSegment(a),
+          prefix: prefix,
+        ).compareTo(
+          _parseCorruptTimestampName(_lastSegment(b), prefix: prefix),
+        );
+        if (byTs != 0) return byTs;
+        return a.path.compareTo(b.path);
+      });
+    return sorted.last;
+  }
+
+  /// Same-base recovery-артефакт для подтверждения raw main: имя
+  /// начинается с `$base.` и имеет допустимый recovery-префикс.
+  static bool _isSameBaseRecoveryArtifactName(String name, String base) {
+    if (!name.startsWith('$base.')) return false;
+    return name.startsWith('$base.corrupt-') ||
+        name.startsWith('$base.recovery-pending.corrupt-') ||
+        name.startsWith('$base.pre-skip-save-') ||
+        name.startsWith('$base.pre-recovery-') ||
+        name.startsWith('$base.pre-dismiss-') ||
+        name.startsWith('$base.resolved-') ||
+        name.startsWith('$base.pending-dismiss-') ||
+        name.startsWith('$base.pending-recovery-');
   }
 
   static bool _isRecoveryArtifact(String name) {
     if (!name.endsWith('.json')) return false;
-    return name.contains('.pre-skip-save-') ||
+    return name.contains('.corrupt-') ||
+        name.contains('.pre-skip-save-') ||
         name.contains('.pre-recovery-') ||
         name.contains('.pre-dismiss-') ||
         name.contains('.resolved-') ||
@@ -384,7 +774,7 @@ class BackupManager {
   /// staging удаляется в `finally`. Если ошибка на Pass 3 (`rename`
   /// упал в середине) — возможно частичное состояние; оно
   /// восстанавливается вызывающим кодом через auto-backup
-  /// (`performRestoreCore`) или backup-pre-import (`DataImporter`) —
+  /// (`performRestoreLocked`) или backup-pre-import (`DataImporter`) —
   /// оба flow backup-first.
   ///
   /// Возвращает `true` при успехе, `false` при любой ошибке
@@ -426,6 +816,18 @@ class BackupManager {
       final seenTargets = <String>{};
 
       for (final archiveFile in archive) {
+        // Проверяем ВСЕ записи (включая директории) на зарезервированный
+        // сервисный каталог: архив отклоняется целиком до staging.
+        if (_isReservedTxEntryName(
+          archiveFile.name,
+          isWindows: Platform.isWindows,
+        )) {
+          debugPrint(
+            'BackupManager._extractZipToDocs: '
+            'reserved tx entry: "${archiveFile.name}"',
+          );
+          return false;
+        }
         if (!archiveFile.isFile) continue;
         final name = archiveFile.name;
 
@@ -550,6 +952,39 @@ class BackupManager {
   /// `\` и `/` трактуются как разделители независимо от платформы:
   /// ZIP-spec требует `/`, но недобросовестные архивы могут
   /// использовать `\` (это path traversal на Windows).
+  /// Чистое правило: имя записи архива указывает на зарезервированный
+  /// сервисный каталог `.drblackfit_tx` (включая алиасы Windows).
+  static bool _isReservedTxEntryName(
+    String name, {
+    required bool isWindows,
+  }) {
+    var normalized = name.replaceAll('\\', '/');
+    normalized = p.posix.normalize(normalized);
+    while (normalized.startsWith('./')) {
+      normalized = normalized.substring(2);
+    }
+    if (normalized.endsWith('/')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    if (normalized.isEmpty) return false;
+    final segments = normalized.split('/');
+    const reserved = '.drblackfit_tx';
+    if (segments.first.toLowerCase() == reserved) return true;
+    if (isWindows) {
+      for (final segment in segments) {
+        // ADS/colon-алиас (в т.ч. `dir:stream`).
+        if (segment.contains(':')) return true;
+        var trimmed = segment;
+        while (trimmed.isNotEmpty &&
+            (trimmed.endsWith(' ') || trimmed.endsWith('.'))) {
+          trimmed = trimmed.substring(0, trimmed.length - 1);
+        }
+        if (trimmed.toLowerCase() == reserved) return true;
+      }
+    }
+    return false;
+  }
+
   static bool _isSafeArchiveEntryName(String name) {
     if (name.isEmpty) return false;
     if (name.contains('\x00')) return false;
@@ -570,10 +1005,11 @@ class BackupManager {
   /// `null` — если бэкапить нечего или произошла ошибка.
   static Future<File?> _createAutoBackup(
     Directory appDocDir, {
+    StorageLease? lease,
     String prefix = 'backup_pre_restore_',
   }) async {
     try {
-      final zipBytes = await _buildZipBytes(appDocDir);
+      final zipBytes = await _buildZipBytes(appDocDir, lease: lease);
       if (zipBytes == null) return null;
 
       await _pruneOldAutoBackups(appDocDir, prefix: prefix);
@@ -741,18 +1177,33 @@ class BackupManager {
   /// остаётся (ОС может читать его позже) и чистится в начале
   /// следующего `backup()` по возрасту (> 24 ч).
   static Future<String?> backup() async {
+    File? tempFile;
     try {
-      final appDocDir = await appDocDirProvider();
-      final zipBytes = await _buildZipBytes(appDocDir);
-      if (zipBytes == null) {
-        return null;
-      }
-      final tempDir = await tempDirProvider();
-      await _pruneOldBackupTempFiles(tempDir);
-      final tempFile = File(
-        '${tempDir.path}/drblackfit_backup_${DateTime.now().millisecondsSinceEpoch}.zip',
-      );
-      await tempFile.writeAsBytes(zipBytes);
+      // Держим lease только на проверку/сборку/запись temp. Долгий
+      // share — уже вне замка.
+      tempFile = await StorageWriteGate.shared.run((lease) async {
+        final appDocDir = await appDocDirProvider();
+        if (await _storageBlocked(appDocDir)) {
+          throw StateError('хранилище заблокировано (журнал/барьер)');
+        }
+        final zipBytes = await _buildZipBytes(appDocDir, lease: lease);
+        if (zipBytes == null) {
+          return null;
+        }
+        final tempDir = await tempDirProvider();
+        await _pruneOldBackupTempFiles(tempDir);
+        final file = File(
+          '${tempDir.path}/drblackfit_backup_'
+          '${DateTime.now().millisecondsSinceEpoch}.zip',
+        );
+        await file.writeAsBytes(zipBytes, flush: true);
+        return file;
+      });
+      if (tempFile == null) return null;
+    } catch (e) {
+      return 'Ошибка при создании резервной копии: $e';
+    }
+    try {
       final result = await shareProvider(
         ShareParams(
           files: [XFile(tempFile.path)],
@@ -777,10 +1228,9 @@ class BackupManager {
     }
   }
 
-  /// Публичный сценарий восстановления: выбор файла → ядро.
-  ///
-  /// Ядро — [performRestoreCore] — принимает колбэки для диалога и
-  /// уведомлений, что делает его тестируемым в отрыве от UI.
+  /// Публичный сценарий восстановления: выбор файла и подтверждение —
+  /// **до** захвата lease; затем locked-ядро под lease; сообщения —
+  /// после освобождения lease.
   static Future<void> restore({
     required AppDataStore store,
     required BuildContext context,
@@ -803,37 +1253,72 @@ class BackupManager {
     final zipPath = pickResult.path!;
     final archiveName = zipPath.split(Platform.pathSeparator).last;
 
-    final hadData = restoreHadData(store);
-
-    await performRestoreCore(
-      zipPath: zipPath,
-      archiveName: archiveName,
-      reload: store.reloadAll,
-      hadData: hadData,
-      hasPendingRecovery: store.hasAnyPendingRecovery,
-      confirm: () async {
-        if (!context.mounted) return false;
-        return showConfirmRestoreDialog(
-          context: context,
-          archiveName: archiveName,
-          currentProfileName: store.currentProfile?.name ?? '—',
-          activeWorkoutsCount: store.workouts.length,
-          activeMeasurementsCount: store.measurements.length,
-          activeTrainingDaysCount: store.trainingDays.length,
-          profilesCount: store.profiles.length,
-          exercisesCount: store.exercises.length,
+    if (!context.mounted) return;
+    final bool confirmed;
+    try {
+      confirmed = await confirmRestoreProvider(
+        context: context,
+        archiveName: archiveName,
+        currentProfileName: store.currentProfile?.name ?? '—',
+        activeWorkoutsCount: store.workouts.length,
+        activeMeasurementsCount: store.measurements.length,
+        activeTrainingDaysCount: store.trainingDays.length,
+        profilesCount: store.profiles.length,
+        exercisesCount: store.exercises.length,
+      );
+    } catch (e) {
+      if (context.mounted) {
+        MessageNotifier.showError(
+          'Не удалось открыть подтверждение восстановления: $e',
+          context,
         );
-      },
-      showInfo: (msg) {
-        if (context.mounted) MessageNotifier.showInfo(msg, context);
-      },
-      showWarning: (msg) {
-        if (context.mounted) MessageNotifier.showWarning(msg, context);
-      },
-      showError: (msg) {
-        if (context.mounted) MessageNotifier.showError(msg, context);
-      },
-    );
+      }
+      return;
+    }
+    // Отказ пользователя: lease не брался, cancelled формирует только
+    // внешняя UI-обёртка.
+    if (!confirmed) return;
+
+    RestoreExecution? execution;
+    Object? failure;
+    try {
+      execution = await StorageWriteGate.shared.run((lease) async {
+        final appDocDir =
+            store.storageDirectory ?? await appDocDirProvider();
+        return performRestoreLocked(
+          store: store,
+          appDocDir: appDocDir,
+          zipPath: zipPath,
+          archiveName: archiveName,
+          lease: lease,
+        );
+      });
+    } catch (e, st) {
+      failure = e;
+      debugPrint('BackupManager.restore failed: $e\n$st');
+    }
+
+    if (!context.mounted) return;
+    if (failure != null || execution == null) {
+      MessageNotifier.showError(
+        'Не удалось восстановить данные: ${failure ?? 'неизвестная ошибка'}',
+        context,
+      );
+      return;
+    }
+    for (final message in execution.messages) {
+      switch (message.kind) {
+        case RestoreMessageKind.info:
+          MessageNotifier.showInfo(message.text, context);
+          break;
+        case RestoreMessageKind.warning:
+          MessageNotifier.showWarning(message.text, context);
+          break;
+        case RestoreMessageKind.error:
+          MessageNotifier.showError(message.text, context);
+          break;
+      }
+    }
   }
 
   /// Seam для unit-теста проводки `restore()`: `hadData` — «есть
@@ -853,149 +1338,255 @@ class BackupManager {
     String prefix,
   ) => _tryRestoreFromAnyBackup(docsDir, prefix);
 
-  /// Тестируемое ядро `restore()`: подтверждение → авто-бэкап →
-  /// распаковка → (при ошибке распаковки) откат → `reload` →
-  /// уведомление. Вся UI-обвязка (диалог, SnackBar) передана
-  /// колбэками.
-  @visibleForTesting
-  static Future<RestoreOutcome> performRestoreCore({
+  /// Locked-ядро restore: только под активным lease, без gate/UI/confirm.
+  ///
+  /// Повторно вычисляет pending/hadData под lease, проверяет барьер по
+  /// каноническому фактическому каталогу и сверяет его с
+  /// `store.storageDirectory`. Возвращает исход + сообщения-данные.
+  static Future<RestoreExecution> performRestoreLocked({
+    required AppDataStore store,
+    required Directory appDocDir,
     required String zipPath,
     required String archiveName,
-    required Future<void> Function() reload,
-    required Future<bool> Function() confirm,
-    required bool hadData,
-    required void Function(String) showInfo,
-    required void Function(String) showWarning,
-    required void Function(String) showError,
-    bool hasPendingRecovery = false,
+    required StorageLease lease,
   }) async {
-    // Pending — данные пользователя (несохранённые изменения после
-    // повреждения). Restore загрузит pending вместо восстановленных
-    // данных. Отказ дешёвый (до confirm, до auto-backup, до распаковки).
-    if (hasPendingRecovery) {
-      showError(
-        'Есть несохранённые изменения после повреждения (pending). '
-        'Сначала разрешите карантин в диалоге восстановления, '
-        'затем повторите восстановление.',
+    _checkLease(lease);
+
+    final String actualKey;
+    try {
+      actualKey = await StorageRecoveryRegistry.canonicalize(appDocDir);
+    } catch (e) {
+      return RestoreExecution(
+        outcome: RestoreOutcome.storageBlocked,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Каталог восстановления недоступен: $e. Данные не изменены.',
+          ),
+        ],
       );
-      return RestoreOutcome.pendingRecoveryExists;
     }
 
-    if (!await confirm()) return RestoreOutcome.cancelled;
+    final rawStored = store.storageDirectory;
+    if (rawStored == null) {
+      return const RestoreExecution(
+        outcome: RestoreOutcome.storageBlocked,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Восстановление недоступно: store не привязан к каталогу '
+            'документов. Данные не изменены.',
+          ),
+        ],
+      );
+    }
+    String storedKey;
+    try {
+      storedKey = await StorageRecoveryRegistry.canonicalize(rawStored);
+    } catch (e) {
+      return RestoreExecution(
+        outcome: RestoreOutcome.storageBlocked,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Каталог store недоступен: $e. Данные не изменены.',
+          ),
+        ],
+      );
+    }
+    if (actualKey != storedKey) {
+      return const RestoreExecution(
+        outcome: RestoreOutcome.storageBlocked,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Каталог восстановления не совпадает с каталогом store. '
+            'Данные не изменены.',
+          ),
+        ],
+      );
+    }
 
-    // Слишком большой файл — отдельный исход: это может быть валидная
-    // копия DrBlackFit, поэтому «выберите файл из меню backup» было бы
-    // ложной инструкцией. Проверка дешёвая и идёт до чтения байтов
-    // внутри `_isDrBlackFitBackup`.
+    // Барьер: только registry/prepared/флаг store; canMutate* не
+    // участвуют (он false и при карантине/отсутствии профиля).
+    final blocked =
+        store.storageNeedsResync ||
+        StorageRecoveryRegistry.cacheNeedsResync(actualKey) ||
+        await StorageRecoveryRegistry.hasPreparedJournal(
+          Directory(actualKey),
+        );
+    if (blocked) {
+      return const RestoreExecution(
+        outcome: RestoreOutcome.storageBlocked,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Хранилище заблокировано незавершённой операцией или '
+            'барьером. Данные не изменены.',
+          ),
+        ],
+      );
+    }
+
+    // Повторно под lease: pending мог появиться, пока читали диалог.
+    if (store.hasAnyPendingRecovery) {
+      return const RestoreExecution(
+        outcome: RestoreOutcome.pendingRecoveryExists,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Есть несохранённые изменения после повреждения (pending). '
+            'Сначала разрешите карантин в диалоге восстановления, '
+            'затем повторите восстановление.',
+          ),
+        ],
+      );
+    }
+
     int? sizeBytes;
     try {
       sizeBytes = await File(zipPath).length();
     } catch (e) {
-      debugPrint('BackupManager.performRestoreCore: length failed: $e');
+      debugPrint('BackupManager.performRestoreLocked: length failed: $e');
     }
     if (sizeBytes != null && sizeBytes > kMaxImportFileSizeBytes) {
-      showError(
-        'Файл слишком большой: '
-        '${(sizeBytes / 1024 / 1024).toStringAsFixed(1)} МБ, '
-        'лимит ${kMaxImportFileSizeBytes ~/ 1024 ~/ 1024} МБ. '
-        'Данные не изменены.',
+      return RestoreExecution(
+        outcome: RestoreOutcome.tooLarge,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Файл слишком большой: '
+            '${(sizeBytes / 1024 / 1024).toStringAsFixed(1)} МБ, '
+            'лимит ${kMaxImportFileSizeBytes ~/ 1024 ~/ 1024} МБ. '
+            'Данные не изменены.',
+          ),
+        ],
       );
-      return RestoreOutcome.tooLarge;
     }
 
-    // Валидация «это вообще backup DrBlackFit?» — ДО auto-backup и ДО
-    // распаковки. Если файл не наш, отказ должен быть дешёвым:
-    // никакого лишнего backup_pre_restore_*, никакого мусора в
-    // appDocDir, никаких сообщений «Восстановлено» при фактически
-    // нетронутых данных.
     if (!await _isDrBlackFitBackup(zipPath)) {
-      showError(
-        'Файл не является резервной копией DrBlackFit. '
-        'Выберите файл, созданный через меню «Резервное копирование». '
-        'Данные не изменены.',
+      return const RestoreExecution(
+        outcome: RestoreOutcome.invalidBackup,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Файл не является резервной копией DrBlackFit. '
+            'Выберите файл, созданный через меню «Резервное копирование». '
+            'Данные не изменены.',
+          ),
+        ],
       );
-      return RestoreOutcome.invalidBackup;
     }
 
-    final appDocDir = await appDocDirProvider();
-    final autoBackup = await _createAutoBackup(appDocDir);
+    final docsDir = Directory(actualKey);
+    final autoBackup = await _createAutoBackup(docsDir, lease: lease);
     final backupName = autoBackup?.path.split(Platform.pathSeparator).last;
-
-    // NEW: блокировка до распаковки. `hadData` — не только
-    // журнал/измерения/дни, а любое пользовательское состояние
-    // (`AppDataStore.hasBackupWorthyData`: настройки, профили,
-    // изменённые справочники, pending/карантин). Если данные были
-    // (hadData: true), а авто-бэкап создать не удалось — restore может
-    // их перезаписать без возможности отката. Не та операция, чтобы
-    // «рискнуть». Пользователь может распаковать ZIP вручную, если
-    // очень нужно.
+    // HadData пересчитывается под lease; сводка до диалога —
+    // информационная.
+    final hadData = store.hasBackupWorthyData;
     if (hadData && autoBackup == null) {
-      showError(
-        'Не удалось создать резервную копию перед восстановлением.\n'
-        'Восстановление отменено, данные не тронуты.\n'
-        'Если хотите восстановить вручную — распакуйте архив '
-        'резервной копии в каталог приложения.',
+      return const RestoreExecution(
+        outcome: RestoreOutcome.backupFailedBeforeRestore,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Не удалось создать резервную копию перед восстановлением.\n'
+            'Восстановление отменено, данные не тронуты.\n'
+            'Если хотите восстановить вручную — распакуйте архив '
+            'резервной копии в каталог приложения.',
+          ),
+        ],
       );
-      return RestoreOutcome.backupFailedBeforeRestore;
     }
 
-    final unpackOk = await extractZipToDocsProvider(File(zipPath), appDocDir);
+    final unpackOk = await extractZipToDocsProvider(File(zipPath), docsDir);
     if (!unpackOk) {
       if (autoBackup != null) {
-        // Multi-backup rollback: пробуем все бэкапы своего пула,
-        // свежий первым. Если свежий повреждён — спасаемся старым.
         final restoredPath = await _tryRestoreFromAnyBackup(
-          appDocDir,
+          docsDir,
           'backup_pre_restore_',
         );
         if (restoredPath != null) {
-          showError(
-            'Не удалось восстановить из $archiveName.\n'
-            'Прежние данные восстановлены автоматически. '
-            'Если приложение работает некорректно — перезапустите его.',
+          return RestoreExecution(
+            outcome: RestoreOutcome.unpackFailedRolledBack,
+            messages: [
+              RestoreMessage(
+                RestoreMessageKind.error,
+                'Не удалось восстановить из $archiveName.\n'
+                'Прежние данные восстановлены автоматически. '
+                'Если приложение работает некорректно — перезапустите его.',
+              ),
+            ],
           );
-          return RestoreOutcome.unpackFailedRolledBack;
-        } else {
-          // Все бэкапы пула битые (или не распаковались). Показываем
-          // путь к самому свежему — тот, что создан в начале
-          // performRestoreCore, он же первый в сортировке.
-          showError(
-            'Не удалось восстановить из $archiveName.\n'
-            'Не удалось и откатить изменения.\n'
-            'Резервная копия прежних данных: ${autoBackup.path}\n'
-            'Перезапустите приложение.',
-          );
-          return RestoreOutcome.unpackFailedRollbackFailed;
         }
-      } else {
-        showError('Не удалось восстановить из $archiveName.');
-        return RestoreOutcome.unpackFailedNoBackup;
+        // Откат не удался: барьер до освобождения lease.
+        StorageRecoveryRegistry.setCacheNeedsResync(actualKey, true);
+        return RestoreExecution(
+          outcome: RestoreOutcome.unpackFailedRollbackFailed,
+          messages: [
+            RestoreMessage(
+              RestoreMessageKind.error,
+              'Не удалось восстановить из $archiveName.\n'
+              'Не удалось и откатить изменения.\n'
+              'Резервная копия прежних данных: ${autoBackup.path}\n'
+              'Перезапустите приложение.',
+            ),
+          ],
+        );
       }
+      return RestoreExecution(
+        outcome: RestoreOutcome.unpackFailedNoBackup,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Не удалось восстановить из $archiveName.',
+          ),
+        ],
+      );
     }
 
     try {
-      await reload();
+      await store.reloadAll(lease: lease);
       if (backupName != null) {
-        showInfo(
-          'Восстановлено из $archiveName.\n'
-          'Копия прежних данных: $backupName',
+        return RestoreExecution(
+          outcome: RestoreOutcome.success,
+          messages: [
+            RestoreMessage(
+              RestoreMessageKind.info,
+              'Восстановлено из $archiveName.\n'
+              'Копия прежних данных: $backupName',
+            ),
+          ],
         );
-        return RestoreOutcome.success;
       }
-      // Сюда попадаем только при hadData: false — блокировка выше
-      // уже отсекла hadData: true без бэкапа.
-      showInfo('Восстановлено из $archiveName.');
-      return RestoreOutcome.success;
-    } catch (e) {
-      debugPrint('BackupManager.performRestoreCore: reload failed: $e');
-      showError(
-        'Данные заменены, но приложение не смогло их прочитать.\n'
-        'Перезапустите приложение.\n'
-        'Копия прежних данных: ${autoBackup?.path ?? '—'}',
+      return RestoreExecution(
+        outcome: RestoreOutcome.success,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.info,
+            'Восстановлено из $archiveName.',
+          ),
+        ],
       );
-      return RestoreOutcome.reloadFailed;
+    } catch (e) {
+      debugPrint('BackupManager.performRestoreLocked: reload failed: $e');
+      // Файлы заменены, но память не подтверждена — барьер до
+      // освобождения lease.
+      StorageRecoveryRegistry.setCacheNeedsResync(actualKey, true);
+      return RestoreExecution(
+        outcome: RestoreOutcome.reloadFailed,
+        messages: [
+          RestoreMessage(
+            RestoreMessageKind.error,
+            'Данные заменены, но приложение не смогло их прочитать.\n'
+            'Перезапустите приложение.\n'
+            'Копия прежних данных: ${autoBackup?.path ?? '—'}',
+          ),
+        ],
+      );
     }
   }
+
 }
 
 class _ExtractEntry {

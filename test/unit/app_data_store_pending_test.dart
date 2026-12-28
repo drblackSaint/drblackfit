@@ -2,11 +2,22 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:drblackfit/data/app_state.dart';
+import 'package:drblackfit/data/category_entry.dart';
 import 'package:drblackfit/data/data_manager.dart';
+import 'package:drblackfit/data/day_category_entry.dart';
+import 'package:drblackfit/data/exercise_entry.dart';
+import 'package:drblackfit/data/measurement_category_entry.dart';
+import 'package:drblackfit/data/measurement_entry.dart';
+import 'package:drblackfit/data/profile_entry.dart';
 import 'package:drblackfit/data/repository_exceptions.dart';
+import 'package:drblackfit/data/settings_entry.dart';
 import 'package:drblackfit/data/settings_patch.dart';
+import 'package:drblackfit/data/storage_write_gate.dart';
+import 'package:drblackfit/data/training_day_entry.dart';
 import 'package:drblackfit/data/workout_entry.dart';
 import 'package:drblackfit/repositories/app_data_store.dart';
+import 'package:drblackfit/repositories/corruption_monitor.dart';
 
 /// Phase 3 (B3(c)): pending detection и `PendingWriteException`.
 ///
@@ -23,6 +34,47 @@ import 'package:drblackfit/repositories/app_data_store.dart';
 ///  - падение listener'а не подавляет pending;
 ///  - H2: сбой I/O в `_refreshCorruptionInfoSilent` не выходит наружу и
 ///    не подменяет `PendingWriteException`.
+/// DataManager, у которого список карантинов падает IO-ошибкой.
+class _ThrowingListManager extends DataManager<WorkoutEntry> {
+  _ThrowingListManager() : super('workouts.json', WorkoutEntry.fromMap);
+
+  @override
+  Future<List<CorruptFile>> listCorruptFiles() async {
+    throw const FileSystemException('boom');
+  }
+}
+
+/// Settings-менеджер, поднимающий pending на первой записи (как widget
+/// double), но без диска (`persistChanges=false`).
+class _PendingSettingsManager extends DataManager<SettingsEntry> {
+  _PendingSettingsManager()
+      : super('settings.json', SettingsEntry.fromMap, isReferenceTable: true);
+
+  bool _pending = false;
+
+  @override
+  bool get hasPendingRecovery => _pending;
+
+  @override
+  Future<List<CorruptFile>> listCorruptFiles() async => const [];
+
+  @override
+  Future<int> performAddEntry(SettingsEntry entry, StorageLease lease) {
+    _pending = true;
+    return super.performAddEntry(entry, lease);
+  }
+
+  @override
+  Future<void> performUpdateEntry(
+    int id,
+    SettingsEntry entry,
+    StorageLease lease,
+  ) {
+    _pending = true;
+    return super.performUpdateEntry(id, entry, lease);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -32,6 +84,7 @@ void main() {
   setUp(() async {
     originalDirectoryProvider = DataManager.directoryProvider;
     DataManager.saveDataCallCount = 0;
+    AppDataStore.debugHook = null;
     DataManager.persistChanges = true;
     tempDir = await Directory.systemTemp.createTemp('drblackfit_pending_');
     DataManager.directoryProvider = () async => tempDir;
@@ -39,6 +92,7 @@ void main() {
 
   tearDown(() async {
     DataManager.persistChanges = true;
+    AppDataStore.debugHook = null;
     DataManager.directoryProvider = originalDirectoryProvider;
     if (await tempDir.exists()) {
       await tempDir.delete(recursive: true);
@@ -301,37 +355,90 @@ void main() {
           reason: 'каталог действительно удалён — refresh обязан был упасть');
     });
 
-    test('init() не пробрасывает IO-ошибку из silent-refresh', () async {
-      // Запись выключена: populate/migrate не должны упасть на уже
-      // удалённом каталоге. Тест — про чтение: `listCorruptFiles()` →
-      // `Directory.list()` на удалённом каталоге бросает
-      // PathNotFoundException, и init не должен её пробросить.
+    test('refreshSilent глотает IO-ошибку listCorruptFiles', () async {
+      // С init под lease уведомления доставляются post-release, поэтому
+      // удалить каталог «между load и refresh» из listener'а больше
+      // нельзя. H2 проверяем напрямую на CorruptionMonitor: IO-ошибка
+      // refresh не выходит наружу и кэш остаётся несобранным.
+      final monitor = CorruptionMonitor(
+        managersByBase: () => {'workouts': _ThrowingListManager()},
+        reloadAll: ({StorageLease? lease}) async {},
+        notifyListeners: ({StorageLease? lease}) {},
+      );
+      await expectLater(monitor.refreshSilent(), completes);
+      expect(monitor.cache, isNull);
+    });
+
+    test('_mutate: IO-ошибка refresh не маскирует PendingWriteExceptionVoid',
+        () async {
       DataManager.persistChanges = false;
+      final settings = _PendingSettingsManager();
+      final store = AppDataStore.withManagers(
+        exerciseManager: DataManager<ExerciseEntry>(
+          'exercises.json',
+          ExerciseEntry.fromMap,
+        ),
+        categoryManager: DataManager<CategoryEntry>(
+          'categories.json',
+          CategoryEntry.fromMap,
+        ),
+        trainingDayManager: DataManager<TrainingDayEntry>(
+          'trainingday.json',
+          TrainingDayEntry.fromMap,
+        ),
+        workoutManager: _ThrowingListManager(),
+        settingsManager: settings,
+        measurementCategoryManager: DataManager<MeasurementCategoryEntry>(
+          'measurement_categories.json',
+          MeasurementCategoryEntry.fromMap,
+        ),
+        measurementManager: DataManager<MeasurementEntry>(
+          'measurements.json',
+          MeasurementEntry.fromMap,
+        ),
+        dayCategoryManager: DataManager<DayCategoryEntry>(
+          'day_categories.json',
+          DayCategoryEntry.fromMap,
+        ),
+        profileManager: DataManager<ProfileEntry>(
+          'profiles.json',
+          ProfileEntry.fromMap,
+        ),
+        appStateManager: DataManager<AppState>(
+          'app_state.json',
+          AppState.fromMap,
+        ),
+        initialProfileId: 1,
+      );
+      var notified = 0;
+      store.addListener(() => notified++);
 
-      // Singleton ещё не инициализирован — успеваем подписаться до init.
-      final store = AppDataStore();
-      var deleted = false;
-      store.addListener(() {
-        // `_loadAll` вызывается до финального `_refreshCorruptionInfoSilent`.
-        if (deleted) return;
-        deleted = true;
-        try {
-          tempDir.deleteSync(recursive: true);
-        } catch (_) {
-          // Ошибку удаления покажет проверка `tempDir.exists()` ниже.
+      await expectLater(
+        store.patchSettings(const SettingsPatch(age: 30)),
+        throwsA(isA<PendingWriteExceptionVoid>()),
+      );
+      // Refresh упал на listCorruptFiles (workouts) — проглочен; кэш не
+      // собран, уведомление всё равно доставлено post-release.
+      expect(store.corruptionCache, isNull);
+      expect(notified, 2,
+          reason: 'refreshSettings + pending-branch: оба notify доставлены');
+      expect(store.settings?.age, 30);
+    });
+
+    test('init: IO-ошибка refresh перед финальным silent-refresh проглочена',
+        () async {
+      DataManager.persistChanges = false;
+      AppDataStore.debugHook = (point) async {
+        if (point == 'init:before-refresh') {
+          await tempDir.delete(recursive: true);
         }
-      });
-
-      await expectLater(store.init(), completes);
-
-      expect(deleted, isTrue);
+      };
+      final store = await AppDataStore.createForTesting();
       expect(await tempDir.exists(), isFalse);
-      expect(store.currentProfileId, greaterThan(0),
-          reason: 'init дошёл до конца, данные в памяти собраны');
-      expect(store.profiles, isNotEmpty);
       expect(store.corruptionCache, isNull,
-          reason: 'кэш не успел собраться (listCorruptFiles упал), '
-              'но исключение проглочено');
+          reason: 'refresh упал на удалённом каталоге, исключение проглочено');
+      expect(store.profiles, isNotEmpty);
+      expect(store.currentProfileId, greaterThan(0));
     });
   });
 }

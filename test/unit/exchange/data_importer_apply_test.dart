@@ -526,6 +526,90 @@ void main() {
     });
   });
 
+  group('applyImport при активном карантине', () {
+    const badBytes = [0x5B, 0x7B, 0xFF, 0xFE, 0x7D, 0x5D];
+
+    List<File> backups() => tempDir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path
+            .split(RegExp(r'[\\/]'))
+            .last
+            .startsWith('backup_pre_import_'))
+        .toList();
+
+    test('UTF-8 quarantine → failed с key quarantine, без backup/pending/'
+        'изменений main и копии', () async {
+      final workouts = File('${tempDir.path}/workouts.json');
+      await workouts.writeAsBytes(badBytes);
+      final qStore = await AppDataStore.createForTesting();
+      expect(qStore.hasAnyPendingRecovery, isFalse);
+      expect(qStore.hasAnyUnresolvedQuarantine, isTrue);
+      final copies = tempDir.listSync().whereType<File>().where(
+            (f) => f.path.split(RegExp(r'[\\/]')).last
+                .startsWith('workouts.corrupt-'),
+          ).toList();
+      expect(copies, hasLength(1));
+      final copyBytes = await copies.single.readAsBytes();
+
+      final qImporter = DataImporter(
+        store: qStore,
+        registry: SheetRegistry.standard(),
+      );
+      final result = await qImporter.applyImport(
+        const [],
+        ExportFormat.zipCsv,
+        deleteMissing: false,
+      );
+
+      expect(result.outcome, ImportOutcome.failed);
+      expect(result.errors, hasLength(1));
+      expect(result.errors.first.sectionName, 'quarantine');
+      expect(result.errors.first.message, contains('неразрешённый карантин'));
+      expect(backups(), isEmpty);
+      expect(
+        await File('${workouts.path}.recovery-pending.json').exists(),
+        isFalse,
+      );
+      expect(await workouts.readAsBytes(), badBytes);
+      expect(await copies.single.readAsBytes(), copyBytes);
+      expect(copies, hasLength(1));
+    });
+
+    test('legacy quarantine → failed, без backup/pending', () async {
+      final copy = File(
+        '${tempDir.path}/workouts.corrupt-2026-01-01T00-00-00.json',
+      );
+      await copy.writeAsString('not json');
+      final qStore = await AppDataStore.createForTesting();
+      expect(qStore.hasAnyPendingRecovery, isFalse);
+      expect(qStore.hasAnyUnresolvedQuarantine, isTrue);
+
+      final qImporter = DataImporter(
+        store: qStore,
+        registry: SheetRegistry.standard(),
+      );
+      final result = await qImporter.applyImport(
+        const [],
+        ExportFormat.zipCsv,
+        deleteMissing: false,
+      );
+
+      expect(result.outcome, ImportOutcome.failed);
+      expect(result.errors, hasLength(1));
+      expect(result.errors.first.sectionName, 'quarantine');
+      expect(result.errors.first.message, contains('неразрешённый карантин'));
+      expect(backups(), isEmpty);
+      expect(
+        await File('${tempDir.path}/workouts.json.recovery-pending.json')
+            .exists(),
+        isFalse,
+      );
+      expect(await File('${tempDir.path}/workouts.json').exists(), isFalse);
+      expect(await copy.readAsString(), 'not json');
+    });
+  });
+
   // ==================== T9: order после apply ====================
 
   group('T9: order нормализуется миграцией после apply', () {
