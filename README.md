@@ -7,6 +7,12 @@
 > (меню → Резервное копирование). Автоматических периодических бэкапов
 > программа не делает; на Android может работать системный Auto Backup.
 
+## Скачать
+
+- **Android 7.0+:** [DrBlackFit-0.10.0.apk](https://github.com/drblackSaint/drblackfit/releases/download/v0.10.0/DrBlackFit-0.10.0.apk)
+- **Windows 10/11 x64:** [DrBlackFit-0.10.0-windows-x64.zip](https://github.com/drblackSaint/drblackfit/releases/download/v0.10.0/DrBlackFit-0.10.0-windows-x64.zip) — внутри `drblackfit.exe`; распакуйте архив целиком.
+- [Исходники](https://github.com/drblackSaint/drblackfit/releases/download/v0.10.0/DrBlackFit-0.10.0-source.zip) · [SHA256SUMS](https://github.com/drblackSaint/drblackfit/releases/download/v0.10.0/SHA256SUMS)
+
 ## Скриншоты
 
 | Журнал тренировок | Прогресс упражнений |
